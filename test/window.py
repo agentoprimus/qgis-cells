@@ -7,7 +7,7 @@ from qgis.PyQt.QtCore import QEventLoop, QPoint, Qt, QTimer
 from qgis.PyQt.QtTest import QTest
 from qgis.PyQt.QtWidgets import QApplication, QFileDialog, QMessageBox
 from qgis.utils import iface, loadPlugin, plugins, startPlugin, updateAvailablePlugins
-gdal.UseExceptions(); OUT = os.environ['OUT']; log = open(OUT + '/window.txt', 'w'); bad = 0; T = tempfile.mkdtemp(); N = Qt.KeyboardModifier.NoModifier; L, R = Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton
+gdal.UseExceptions(); OUT = os.environ['OUT']; log = open(OUT + '/window.txt', 'w', buffering=1); bad = 0; T = tempfile.mkdtemp(); N = Qt.KeyboardModifier.NoModifier; L, R = Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton
 def ok(what, x, more=''):
     global bad; bad += not x; log.write(('ok   ' if x else 'BAD  ') + what + ('' if x else f'  {more}') + '\n'); log.flush()
 def wait(ms=150):
@@ -59,4 +59,7 @@ def go():
     try: main()
     except BaseException: bad += 1; log.write('BAD  error\n' + traceback.format_exc())
     log.write(f'{bad} wrong\n'); log.close(); os._exit(0 if not bad else 1)
-QTimer.singleShot(1500, go)
+import faulthandler; trace = open(OUT + '/stuck.txt', 'w'); faulthandler.dump_traceback_later(100, file=trace)
+def stuck(): QApplication.primaryScreen().grabWindow(0).save(OUT + '/stuck.png'); w = QApplication.activeModalWidget(); log.write(f'BAD  stuck at {w} {w.windowTitle() if w else None} {w.text() if hasattr(w, "text") else None}\n'); os._exit(2)
+watch = QTimer(); watch.setSingleShot(True); watch.timeout.connect(stuck); watch.start(110000)
+log.write('script started\n'); QTimer.singleShot(1500, go)
