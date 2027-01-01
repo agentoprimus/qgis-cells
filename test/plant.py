@@ -1,0 +1,15 @@
+"""Plants one fault at a time in the core; the core test must notice each of them: python3 test/plant.py"""
+import os, sys, shutil, subprocess, tempfile
+from concurrent.futures import ThreadPoolExecutor
+here = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'); src = open(here + '/cell_editor/core.py').read()
+F = [('undo forgets which cells were edits', 'm[r, c] = was', 'm[r, c] = False'), ('a new edit keeps the redo list', 'self.done.append(step); self.undone = []', 'self.done.append(step)'), ('lines only through centres', "['ALL_TOUCHED=TRUE'] if", "[] if"), ('polygons take every touched cell', "if g.GetDimension() == 1 else []", "if g.GetDimension() else []"),
+     ('integers are cut off silently', "if not i['low'] <= v <= i['high']: raise", "if False: raise"), ('scale ignored when writing', "(value - i['offset']) / i['scale']", 'value'), ('lossy files copied as they are', "LOSSY = ('JPEG', ", "LOSSY = ("), ('old statistics stay', "k.startswith('STATISTICS_') for k in md", "False for k in md"),
+     ('overviews stay old', 'if lv: how', 'if False: how'), ('no comparison', 'self._compare(tmp, lambda', '(lambda *a: 0)(tmp, lambda'), ('comparison skips the edits', 'if k: part = want', 'if False: part = want'), ('existing files not looked for', 'if os.path.lexists(f): raise', 'if False: raise'), ('name not reserved', 'os.O_CREAT | os.O_EXCL', 'os.O_CREAT'),
+     ('leftovers stay', "if f.startswith(mark): _remove(os.path.join(folder, f))", "pass"), ('empty file stays after an error', 'for f in final: _remove(f)', 'pass'), ('changed original not noticed', "if self._stamp() != self.stamp: raise Problem('changed')", 'pass'), ('last column lost', 'min(B, self.width - bc * B)', 'min(B, self.width - bc * B - 1)'), ('histograms stay', "c.tag == 'Histograms' or", '')]
+def run(f):
+    d = tempfile.mkdtemp(prefix='plant.', dir=os.environ.get('CELLS_TMP')); os.mkdir(d + '/tmp'); shutil.copytree(here + '/test', d + '/test'); os.mkdir(d + '/cell_editor'); assert f[1] in src, f[0]; open(d + '/cell_editor/core.py', 'w').write(src.replace(f[1], f[2]))
+    try: r = subprocess.run([sys.executable, d + '/test/core.py', 'small'], env={**os.environ, 'CELLS_TMP': d + '/tmp'}, capture_output=True, text=True, timeout=100); L = [l for l in (r.stdout + r.stderr).split('\n') if 'BAD' in l or 'rror' in l or 'Problem' in l]; return f[0], r.returncode == 1 and bool(L), f'exit {r.returncode} ' + (L or ['nothing said'])[-1].strip()[:110]
+    finally: shutil.rmtree(d)
+with ThreadPoolExecutor(2) as x: R = list(x.map(run, F))
+for name, code, line in R: print('noticed ' if code else 'MISSED  ', name, '|', line)
+sys.exit(any(not c for _, c, _ in R))

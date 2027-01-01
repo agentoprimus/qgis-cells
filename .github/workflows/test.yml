@@ -10,7 +10,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - run: docker run --rm -v "$PWD:/w" -w /w docker.io/qgis/qgis:${{ matrix.tag }} sh -c 'which xvfb-run; timeout 120 xvfb-run -a python3 test/probe.py'
+      - run: docker run --rm -v "$PWD:/w" -w /w docker.io/qgis/qgis:${{ matrix.tag }} python3 test/core.py
+      - run: mkdir -p out && docker run --rm -e OUT=/w/out -e QGIS_PLUGINPATH=/w -e PYTHONFAULTHANDLER=1 -v "$PWD:/w" -w /w docker.io/qgis/qgis:${{ matrix.tag }} sh -c 'timeout 200 xvfb-run -a -s "-screen 0 1440x900x24" qgis --nologo --noversioncheck --code test/window.py > out/qgis.log 2>&1; echo "exit $?"; cat out/window.txt; tail -25 out/qgis.log; tail -1 out/window.txt | grep -q "^0 wrong"'
       - if: always()
         uses: actions/upload-artifact@v4
-        with: {name: "canvas-${{ matrix.tag }}", path: canvas.png, if-no-files-found: ignore, retention-days: 3}
+        with: {name: "out-${{ matrix.tag }}", path: out, if-no-files-found: ignore, retention-days: 3}

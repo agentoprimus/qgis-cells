@@ -1,0 +1,120 @@
+"""Checks of the core without a window: python3 test/core.py"""
+import os, sys, math, tempfile, shutil, random, hashlib, time, atexit
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'cell_editor'))
+import numpy as np, core
+from core import Grid, Problem
+from osgeo import gdal, ogr, osr
+gdal.UseExceptions(); gdal.PushErrorHandler('CPLQuietErrorHandler')
+T = tempfile.mkdtemp(prefix='cells.', dir=os.environ.get('CELLS_TMP')); atexit.register(shutil.rmtree, T, True); good = bad = 0; n = 0
+def ok(what, x, more=''):
+    global good, bad
+    if x: good += 1
+    else: bad += 1; print('BAD ', what, str(more)[:300])
+def new(ext='.tif'):
+    global n; n += 1; return f'{T}/{n}{ext}'
+def make(a, kind=None, nd=None, opt=(), gt=(1000, 5, 0, 2000, 0, -5), scale=None, offset=None, driver='GTiff', ext='.tif', ov=None, stats=False):
+    a = a if a.ndim == 3 else a[None]; p = new(ext); d = gdal.GetDriverByName(driver).Create(p, a.shape[2], a.shape[1], a.shape[0], kind or gdal.GDT_Float32, list(opt)); d.SetGeoTransform(gt); s = osr.SpatialReference(); s.ImportFromEPSG(32633); d.SetProjection(s.ExportToWkt())
+    for i, x in enumerate(a):
+        b = d.GetRasterBand(i + 1); nd is None or b.SetNoDataValue(nd); scale is None or b.SetScale(scale); offset is None or b.SetOffset(offset); b.WriteArray(x)
+    d.SetMetadataItem('AREA_OR_POINT', 'Point'); d.SetMetadataItem('NOTE', 'keep me'); d.FlushCache()
+    if stats: [d.GetRasterBand(i + 1).ComputeStatistics(False) for i in range(len(a))]; d.GetRasterBand(1).GetDefaultHistogram(force=1)
+    if ov: d.BuildOverviews('AVERAGE', ov)
+    d = None; return p
+def read(p): return gdal.Open(p).ReadAsArray()
+def sha(p): return hashlib.sha256(open(p, 'rb').read()).hexdigest()
+def fails(code, f, *a):
+    try: f(*a)
+    except Problem as e: return e.code == code
+    except Exception as e: print('   other error', repr(e)[:200])
+    return False
+rng = np.random.default_rng(7); random.seed(7); dem = (rng.random((300, 700)) * 900).astype('f4')
+
+# every number type: what goes in, what comes out, what is refused
+for kind, v, wrong in ((gdal.GDT_Byte, 255, 256), (gdal.GDT_Int16, -32768, 32768), (gdal.GDT_UInt16, 65535, -1), (gdal.GDT_Int32, -2**31, 2**31), (gdal.GDT_UInt32, 2**32 - 1, -1), (gdal.GDT_Int64, 2**53 + 1, 2**63), (gdal.GDT_UInt64, 2**64 - 1, -1), (gdal.GDT_Int8, -128, 128), (gdal.GDT_Float32, 1.1, 1e39), (gdal.GDT_Float64, 1e300, math.inf)):
+    g = Grid(make(np.ones((9, 9)), kind)); name = gdal.GetDataTypeName(kind); t = new(); ok(name + ' set', g.set(1, 4, 5, v) == 1); ok(name + ' too large', fails('range' if g.info[1]['type'].kind in 'iu' else 'range_float', g.set, 1, 0, 0, wrong)); g.save_copy(t); x = read(t); ok(name + ' saved', x[4, 5] == g.info[1]['type'].type(v) and (np.delete(x.ravel(), 41) == 1).all(), x[4, 5])
+    if g.info[1]['type'].kind in 'iu': ok(name + ' half', fails('whole', g.set, 1, 0, 0, 1.5))
+g = Grid(make(np.ones((9, 9)), gdal.GDT_Byte, opt=['NBITS=4'])); ok('4 bits', g.set(1, 1, 1, 15) == 1 and fails('range', g.set, 1, 1, 1, 16)); t = new(); g.save_copy(t); ok('4 bits saved', read(t)[1, 1] == 15)
+g = Grid(make(np.full((9, 9), 100), gdal.GDT_Int16, scale=.1, offset=5)); ok('scaled value', g.to_value(1, g.raw(1, 0, 0)) == 15.0); g.set(1, 0, 0, 20); t = new(); g.save_copy(t); d = gdal.Open(t); ok('scaled saved', read(t)[0, 0] == 150 and d.GetRasterBand(1).GetScale() == .1)
+# NoData
+for nd in (-9999, math.nan):
+    p = make(dem, nd=nd); g = Grid(p); g.set(1, 3, 3, None); ok(f'nodata {nd}', g.is_nodata(1, g.raw(1, 3, 3)) and not g.is_nodata(1, g.raw(1, 3, 4))); ok('nodata twice is no change', g.set(1, 3, 3, None) == 0); t = new(); g.save_copy(t); x = read(t)[3, 3]; ok('nodata saved', x == nd or (x != x and nd != nd)); ok('nodata cell gets a value', g.set(1, 3, 3, 7) == 1)
+ok('no nodata defined', fails('no_nodata', Grid(make(dem)).set, 1, 0, 0, None))
+ok('outside', fails('outside', Grid(make(dem)).set, 1, 300, 0, 1))
+ok('complex refused', fails('complex', Grid, make(np.ones((5, 5)), gdal.GDT_CFloat32)))
+
+# places and shapes, compared with a plain calculation for every cell; also turned and south-up grids
+for gt in ((1000, 5, 0, 2000, 0, -5), (1000, 5, 0, 2000, 0, 5), (1000, 4, 3, 2000, 3, -4), (-3.2, .001, 0, 51, 0, -.0007)):
+    g = Grid(make(dem[:60, :80], gt=gt)); rc = [(random.randrange(60), random.randrange(80)) for _ in range(50)]
+    ok('cell', all(g.cell(*gdal.ApplyGeoTransform(gt, c + random.uniform(.01, .99), r + random.uniform(.01, .99))) == (r, c) for r, c in rc)); ok('cell outside', g.cell(*gdal.ApplyGeoTransform(gt, -.01, 5)) is None and g.cell(*gdal.ApplyGeoTransform(gt, 80.01, 5)) is None)
+    for k in range(15):
+        pts = [(random.uniform(-20, 100), random.uniform(-20, 80)) for _ in range(random.randint(3, 7))]; w = [gdal.ApplyGeoTransform(gt, *q) for q in pts + pts[:1]]; P = ogr.CreateGeometryFromWkt('POLYGON((' + ','.join(f'{x!r} {y!r}' for x, y in w) + '))')
+        r, c = g.cells_in(P.ExportToWkb()); got = set(zip(r.tolist(), c.tolist())); want = set()
+        for i in range(60):
+            for j in range(80):
+                inside = False
+                for (x1, y1), (x2, y2) in zip(pts, pts[1:] + pts[:1]):
+                    if (y1 > i + .5) != (y2 > i + .5) and j + .5 < (x2 - x1) * (i + .5 - y1) / (y2 - y1) + x1: inside = not inside
+                if inside: want.add((i, j))
+        ok('polygon', got == want, (gt, len(got), len(want), sorted(got ^ want)[:5]))
+        a, b = pts[:2]; L = ogr.CreateGeometryFromWkt('LINESTRING(' + ','.join('%r %r' % tuple(gdal.ApplyGeoTransform(gt, *q)) for q in (a, b)) + ')'); r, c = g.cells_in(L.ExportToWkb()); got = set(zip(r.tolist(), c.tolist()))
+        walk = {(math.floor(a[1] + (b[1] - a[1]) * s / 20000), math.floor(a[0] + (b[0] - a[0]) * s / 20000)) for s in range(20001)}; walk = {(i, j) for i, j in walk if 0 <= i < 60 and 0 <= j < 80}; ok('line', walk <= got and len(got - walk) <= 2, (gt, len(got), len(walk), sorted(walk - got)[:4], sorted(got - walk)[:4]))
+g = Grid(make(dem)); ok('shape outside', len(g.cells_in(ogr.CreateGeometryFromWkt('POINT(0 0)').ExportToWkb())[0]) == 0)
+r, c = g.cells_in(ogr.CreateGeometryFromWkt('POINT(1012 1988)').ExportToWkb()); ok('point', list(zip(r, c)) == [(2, 2)], (r, c))
+
+# 400 random steps of set, undo and redo against a second, very simple implementation
+g = Grid(make(dem[None].repeat(2, 0), nd=-9999)); now = dem[None].repeat(2, 0).copy(); past, future = [], []
+for i in range(400):
+    k = random.random()
+    if k < .55:
+        b = random.randint(1, 2); m = random.choice((1, 3, 400, 20000)); r, c = rng.integers(0, 300, m), rng.integers(0, 700, m); v = random.choice((None, random.uniform(-5, 999), 5)); before = now.copy(); now[b - 1][r, c] = -9999 if v is None else np.float32(v); d = int((now != before).sum()); e = g.set(b, r, c, v); ok('changed cells', d == e, (d, e))
+        if d: past.append(before); future = []
+    elif k < .8: ok('undo', (g.undo() > 0) == bool(past)); past and (future.append(now), now := past.pop())
+    else: ok('redo', (g.redo() > 0) == bool(future)); future and (past.append(now), now := future.pop())
+    r, c = random.randrange(300), random.randrange(700); ok('value now', g.raw(1, r, c) == now[0][r, c])
+t = new(); g.save_copy(t); ok('400 steps saved', (read(t) == now).all())
+while g.undo(): pass
+ok('all undone', g.count() == 0 and not g.blocks)
+
+# the file around the cells stays what it was
+for what, opt, kw in (('plain', [], {}), ('tiles+deflate+predictor', ['TILED=YES', 'COMPRESS=DEFLATE', 'PREDICTOR=3'], {}), ('lzw+overviews', ['COMPRESS=LZW'], dict(ov=[2, 4])), ('statistics', [], dict(stats=True)), ('bigtiff', ['BIGTIFF=YES'], {}), ('bands interleaved', ['INTERLEAVE=BAND'], {}), ('world file', ['TFW=YES'], {}), ('lerc', ['COMPRESS=LERC', 'MAX_Z_ERROR=0.5'], {}), ('sparse', ['SPARSE_OK=TRUE', 'TILED=YES'], {})):
+    try: p = make(dem[None].repeat(3, 0), nd=-9999, opt=opt, **kw)
+    except RuntimeError as e: print('     left out:', what, str(e)[:80]); continue
+    h = {f: sha(f) for f in gdal.Open(p).GetFileList()}; old = gdal.Open(p); g = Grid(p); r, c = rng.integers(0, 300, 50), rng.integers(0, 700, 50); g.set(2, r, c, 1234.5); t = new(); g.save_copy(t); d = gdal.Open(t); want = old.ReadAsArray(); want[1][r, c] = 1234.5
+    ok(what + ': cells', (d.ReadAsArray() == want).all()); ok(what + ': original untouched', all(sha(f) == x for f, x in h.items())); ok(what + ': position, system, notes', d.GetGeoTransform() == old.GetGeoTransform() and d.GetProjection() == old.GetProjection() and d.GetMetadataItem('NOTE') == 'keep me' and d.GetMetadataItem('AREA_OR_POINT') == 'Point')
+    if what != 'lerc': ok(what + ': structure', (d.GetMetadata('IMAGE_STRUCTURE'), d.GetRasterBand(1).GetBlockSize()) == (old.GetMetadata('IMAGE_STRUCTURE'), old.GetRasterBand(1).GetBlockSize()))
+    ok(what + ': no old statistics', not any(k.startswith('STATISTICS') for k in d.GetRasterBand(2).GetMetadata()) and all(d.GetRasterBand(i).GetDefaultHistogram(force=0) is None for i in (1, 2, 3)), d.GetRasterBand(2).GetMetadata()); 'stats' in kw and ok('the original does have a histogram', old.GetRasterBand(1).GetDefaultHistogram(force=0) is not None); ok(what + ': same side files', len(d.GetFileList()) == len(old.GetFileList()), d.GetFileList())
+    if 'ov' in kw: o = d.GetRasterBand(2).GetOverview(0).ReadAsArray(); ok('overviews new', d.GetRasterBand(2).GetOverviewCount() == 2 and o[r[0] // 2, c[0] // 2] > 300 and abs(o[r[0] // 2, c[0] // 2] - want[1][r[0] // 2 * 2:r[0] // 2 * 2 + 2, c[0] // 2 * 2:c[0] // 2 * 2 + 2].mean()) < .01)
+p = make(dem, opt=['COMPRESS=LZW']); gdal.Open(p).BuildOverviews('AVERAGE', [2]); ok('outside overview exists', os.path.exists(p + '.ovr')); g = Grid(p); g.set(1, 10, 10, 50000); t = new(); g.save_copy(t); d = gdal.Open(t); o = d.GetRasterBand(1).GetOverview(0); ok('outside overview new', o is not None and o.ReadAsArray()[5, 5] > 12000, o and o.ReadAsArray()[5, 5])
+p = make(dem[:50, :50], driver='HFA', ext='.img'); g = Grid(p); g.set(1, 1, 1, 9); t = new(); g.save_copy(t); w = dem[:50, :50].copy(); w[1, 1] = 9; ok('other format becomes GeoTIFF', gdal.Open(t).GetDriver().ShortName == 'GTiff' and (read(t) == w).all())
+p = new('.asc'); gdal.GetDriverByName('AAIGrid').CreateCopy(p, gdal.Open(make(np.round(dem[:20, :20])))); g = Grid(p); g.set(1, 1, 1, 9); t = new(); g.save_copy(t); ok('ascii grid', read(t)[1, 1] == 9)
+p = make(dem[None].repeat(3, 0) / 4, gdal.GDT_Byte, opt=['COMPRESS=JPEG']); g = Grid(p); g.set(1, 1, 1, 9); t = new(); w = read(p); w[0, 1, 1] = 9; g.save_copy(t); ok('jpeg: neighbours unchanged', (read(t) == w).all())
+
+# nothing is overwritten, nothing is left behind when something goes wrong
+left = lambda: [f for f in os.listdir(T) if f.startswith('~')]
+p = make(dem); g = Grid(p); g.set(1, 1, 1, 9); h = sha(p); ok('not onto itself', fails('exists', g.save_copy, p) and sha(p) == h)
+for side in ('.tif', '.tif.aux.xml', '.tif.ovr', '.tfw'):
+    s = new(''); open(s + side, 'w').write('mine'); ok('not over ' + side, fails('exists', g.save_copy, s + '.tif') and open(s + side).read() == 'mine')
+ok('only tif', fails('ending', g.save_copy, new('.png'))); ok('no folder', fails('folder', g.save_copy, T + '/none/x.tif'))
+for at in (0, .2, .55, .7): t = new(); ok(f'stop at {at}', fails('stopped', g.save_copy, t, lambda q: q < at) and not os.path.exists(t))
+real = Grid._edit
+def wrong(self, out): real(self, out); b = out.GetRasterBand(1); a = b.ReadAsArray(200, 200, 1, 1); b.WriteArray(a + 1, 200, 200)
+Grid._edit = wrong; t = new(); ok('a wrong neighbour is noticed', fails('compare', g.save_copy, t) and not os.path.exists(t)); Grid._edit = real
+Grid._edit = lambda self, out: None; ok('a missing edit is noticed', fails('compare', g.save_copy, t) and not os.path.exists(t)); Grid._edit = real
+hit = []; rep = os.replace
+def somebody(self, out, pr=core.Grid._compare): hit.append(1); open(t, 'w').write('mine'); return pr(self, out, lambda q: True)
+cmp = Grid._compare; Grid._compare = lambda self, tmp, pr: somebody(self, tmp, cmp); ok('a file that appears meanwhile', fails('exists', g.save_copy, t) and hit and open(t).read() == 'mine'); Grid._compare = cmp
+oo = os.open
+def late(f, *a): hit.append(3); open(f, 'w').write('mine'); return oo(f, *a)
+os.open = late; t = new(); x = fails('exists', g.save_copy, t); os.open = oo; ok('a file that appears in the last moment', x and 3 in hit and open(t).read() == 'mine')
+def boom(a, b): hit.append(2); raise PermissionError('no')
+os.replace = boom; t = new()
+try: g.save_copy(t); ok('rename fails', False)
+except PermissionError: ok('rename fails: no empty file', 2 in hit and not os.path.exists(t))
+os.replace = rep
+time.sleep(.02); os.utime(p); ok('original changed meanwhile', fails('changed', g.save_copy, new())); ok('nothing left behind', not left(), left())
+try: Grid(T + '/none.tif'); ok('missing file', False)
+except RuntimeError: ok('missing file', True)
+# size
+if 'small' in sys.argv: print(good, 'of', good + bad, 'right, without the large grid'); sys.exit(bad > 0)
+big = make(np.zeros((6000, 8000), 'f4'), opt=['TILED=YES', 'COMPRESS=DEFLATE']); g = Grid(big); s = time.time(); r, c = np.mgrid[0:2000, 0:2400]; g.set(1, r.ravel(), c.ravel(), 5); a = time.time(); t = new(); g.save_copy(t); e = time.time(); ok('4.8 million cells at once', int((read(t) == 5).sum()) == 4800000); g.undo(); ok('and undone', g.count() == 0); print(f'     4.8 million cells: set {a - s:.1f} s, save and compare 48 million {e - a:.1f} s')
+print(good, 'of', good + bad, 'right'); sys.exit(bad > 0)
