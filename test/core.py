@@ -4,7 +4,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 import numpy as np, core
 from core import Grid, Problem
 from osgeo import gdal, ogr, osr
-gdal.UseExceptions(); gdal.PushErrorHandler('CPLQuietErrorHandler')
+gdal.UseExceptions(); gdal.PushErrorHandler('CPLQuietErrorHandler'); gdal.SetConfigOption('CPL_LOG', os.devnull)
 T = tempfile.mkdtemp(prefix='cells.', dir=os.environ.get('CELLS_TMP')); atexit.register(shutil.rmtree, T, True); good = bad = 0; n = 0
 def ok(what, x, more=''):
     global good, bad
@@ -85,7 +85,7 @@ for what, opt, kw in (('plain', [], {}), ('tiles+deflate+predictor', ['TILED=YES
     ok(what + ': cells', (d.ReadAsArray() == want).all()); ok(what + ': original untouched', all(sha(f) == x for f, x in h.items())); ok(what + ': position, system, notes', d.GetGeoTransform() == old.GetGeoTransform() and d.GetProjection() == old.GetProjection() and d.GetMetadataItem('NOTE') == 'keep me' and d.GetMetadataItem('AREA_OR_POINT') == 'Point')
     if what != 'lerc': ok(what + ': structure', (d.GetMetadata('IMAGE_STRUCTURE'), d.GetRasterBand(1).GetBlockSize()) == (old.GetMetadata('IMAGE_STRUCTURE'), old.GetRasterBand(1).GetBlockSize()))
     ok(what + ': no old statistics', not any(k.startswith('STATISTICS') for k in d.GetRasterBand(2).GetMetadata()) and all(d.GetRasterBand(i).GetDefaultHistogram(force=0) is None for i in (1, 2, 3)), d.GetRasterBand(2).GetMetadata()); 'stats' in kw and ok('the original does have a histogram', old.GetRasterBand(1).GetDefaultHistogram(force=0) is not None); ok(what + ': same side files', len(d.GetFileList()) == len(old.GetFileList()), d.GetFileList())
-    if 'ov' in kw: o = d.GetRasterBand(2).GetOverview(0).ReadAsArray(); ok('overviews new', d.GetRasterBand(2).GetOverviewCount() == 2 and o[r[0] // 2, c[0] // 2] > 300 and abs(o[r[0] // 2, c[0] // 2] - want[1][r[0] // 2 * 2:r[0] // 2 * 2 + 2, c[0] // 2 * 2:c[0] // 2 * 2 + 2].mean()) < .01)
+    if 'ov' in kw: o = d.GetRasterBand(2).GetOverview(0).ReadAsArray(); q = want[1][:300, :700].reshape(150, 2, 350, 2).transpose(0, 2, 1, 3).reshape(150, 350, 4); mean = np.abs(o - q.mean(2)) < .01; one = (np.abs(o[:, :, None] - q) < .01).any(2); ok('overviews new', d.GetRasterBand(2).GetOverviewCount() == 2 and (mean.all() if NEW else (mean | one).all()), (mean.sum(), one.sum()))   # old GDAL does not note the method in the file
 p = make(dem, opt=['COMPRESS=LZW']); gdal.Open(p).BuildOverviews('AVERAGE', [2]); ok('outside overview exists', os.path.exists(p + '.ovr')); g = Grid(p); g.set(1, 10, 10, 50000); t = new(); g.save_copy(t); d = gdal.Open(t); o = d.GetRasterBand(1).GetOverview(0); ok('outside overview new', o is not None and o.ReadAsArray()[5, 5] > 12000, o and o.ReadAsArray()[5, 5])
 p = make(dem[:50, :50], driver='HFA', ext='.img'); g = Grid(p); g.set(1, 1, 1, 9); t = new(); g.save_copy(t); w = dem[:50, :50].copy(); w[1, 1] = 9; ok('other format becomes GeoTIFF', gdal.Open(t).GetDriver().ShortName == 'GTiff' and (read(t) == w).all())
 p = new('.asc'); gdal.GetDriverByName('AAIGrid').CreateCopy(p, gdal.Open(make(np.round(dem[:20, :20])))); g = Grid(p); g.set(1, 1, 1, 9); t = new(); g.save_copy(t); ok('ascii grid', read(t)[1, 1] == 9)
