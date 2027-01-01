@@ -2,8 +2,7 @@
 name=Raster Cell Editor
 qgisMinimumVersion=3.34
 qgisMaximumVersion=4.99
-supportsQt6=True
-version=0.1.1
+version=0.1.2
 author=Agent Oprimus
 email=agent@agentoprimus.com
 description=Click a cell of a raster, see its value, change it. Also cells along a line or inside a polygon, with undo and redo.

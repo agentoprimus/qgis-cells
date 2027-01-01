@@ -1,6 +1,5 @@
 """Edits of single raster cells, without any window: kept in memory, undone and redone, saved as a NEW file. Needs GDAL and numpy only."""
 import contextlib, math, os, traceback, uuid
-import xml.etree.ElementTree as ET
 import numpy as np
 from osgeo import gdal, ogr
 
@@ -87,12 +86,12 @@ class Grid:
         S = PART; rows, cols, n = [], [], 0   # in parts, so that a large shape needs little memory
         if ((c1 - c0) // S + 1) * ((r1 - r0) // S + 1) > 600: raise Problem('too_many', MAX_CELLS)
         with _errors():
-            v = (ogr.GetDriverByName('MEM') or ogr.GetDriverByName('Memory')).CreateDataSource('x'); l = v.CreateLayer('x', None, ogr.wkbUnknown); f = ogr.Feature(l.GetLayerDefn()); f.SetGeometry(g); l.CreateFeature(f)
+            v = (ogr.GetDriverByName('MEM') or ogr.GetDriverByName('Memory')).CreateDataSource('x'); layer = v.CreateLayer('x', None, ogr.wkbUnknown); f = ogr.Feature(layer.GetLayerDefn()); f.SetGeometry(g); layer.CreateFeature(f)
             for y in range(r0, r1, S):
                 for x in range(c0, c1, S):
                     w, h = min(S, c1 - x), min(S, r1 - y)
                     m = gdal.GetDriverByName('MEM').Create('', w, h, 1, gdal.GDT_Byte); m.SetGeoTransform((x, 1, 0, y, 0, 1))
-                    gdal.RasterizeLayer(m, [1], l, burn_values=[1]); r, c = np.nonzero(m.ReadAsArray()); n += len(r)
+                    gdal.RasterizeLayer(m, [1], layer, burn_values=[1]); r, c = np.nonzero(m.ReadAsArray()); n += len(r)
                     if n > MAX_CELLS: raise Problem('too_many', MAX_CELLS)
                     rows.append(r + y); cols.append(c + x)
         return (np.concatenate(rows), np.concatenate(cols)) if rows else (np.zeros(0, int), np.zeros(0, int))
@@ -323,12 +322,21 @@ def _nd(p, q): a, b = p.GetNoDataValue(), q.GetNoDataValue(); return a == b or (
 
 def _clean_xml(a, b):
     """Copies an .aux.xml without the statistics and histograms: they no longer fit after an edit."""
-    try: t = ET.parse(a)
-    except ET.ParseError: return   # GDAL ignores a broken one too
-    for p in list(t.iter()):
-        for c in list(p):
-            if c.tag == 'Histograms' or (c.tag == 'MDI' and (c.get('key') or '').startswith('STATISTICS_')): p.remove(c)
-    t.write(b, encoding='utf-8')
+    with open(a, 'rb') as f: data = f.read()
+    try: text = data.decode('utf-8-sig')
+    except UnicodeDecodeError: text = data.decode('latin-1')
+    try: tree = gdal.ParseXMLString(text)   # GDAL's own reader does not expand entities, so a manipulated file can't fill the memory
+    except RuntimeError: tree = None
+    if not tree: return   # GDAL ignores a broken one too
+
+    def old(n):
+        if n[0] != 0: return False
+        key = next((x[2][1] for x in n[2:] if x[0] == 2 and x[1] == 'key' and len(x) > 2), '')
+        return n[1] in ('Histograms', '?xml') or (n[1] == 'MDI' and key.startswith('STATISTICS_'))
+
+    def clean(n): return n[:2] + [clean(x) for x in n[2:] if not old(x)]
+    roots = [tree] if tree[1] else tree[2:]   # without a name: a list of everything on the top level
+    with open(b, 'w', encoding='utf-8', newline='\n') as f: f.write(''.join(gdal.SerializeXMLTree(clean(x)) for x in roots if not old(x)))
 
 
 def _remove(f):

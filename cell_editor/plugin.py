@@ -4,7 +4,7 @@ from qgis.core import Qgis, QgsCoordinateTransform, QgsCsException, QgsGeometry,
 from qgis.gui import QgsApplicationExitBlockerInterface, QgsMapCanvasItem, QgsMapLayerComboBox, QgsMapTool, QgsRasterBandComboBox, QgsRubberBand
 from qgis.PyQt.QtCore import QPointF, QRectF, Qt, QTimer
 from qgis.PyQt.QtGui import QColor, QFont, QIcon, QImage, QKeySequence, QPen, QPolygonF, QTransform
-from qgis.PyQt.QtWidgets import QApplication, QButtonGroup, QCheckBox, QDockWidget, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressDialog, QPushButton, QRadioButton, QVBoxLayout, QWidget
+from qgis.PyQt.QtWidgets import QButtonGroup, QCheckBox, QDockWidget, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressDialog, QPushButton, QRadioButton, QVBoxLayout, QWidget
 try: from qgis.PyQt.QtGui import QAction
 except ImportError: from qgis.PyQt.QtWidgets import QAction
 from .core import B, Grid, Problem
@@ -52,7 +52,7 @@ class Marks(QgsMapCanvasItem):
                 px = np.zeros((h, w, 4), 'u1'); px[m] = (170, 0, 230, 165); data = px.tobytes(); img = QImage(data, w, h, w * 4, QImage.Format.Format_ARGB32)
                 painter.save(); painter.setTransform(t, True); painter.drawImage(0, 0, img); painter.restore()
             self._numbers(painter, g, band, at, view)
-        except Exception: pass   # never disturb QGIS while it draws; the next refresh tries again
+        except Exception: return   # never disturb QGIS while it draws; the next refresh tries again
 
     def _numbers(self, painter, g, band, at, view):
         back = self.panel.transform(); pts = [back.transform(self.toMapCoordinates(q.toPoint())) for q in (view.topLeft(), view.topRight(), view.bottomLeft(), view.bottomRight())]
@@ -148,13 +148,13 @@ class Panel(QDockWidget):
 
     def ready(self):
         """Opens the file of the chosen layer, once."""
-        l = self.layer()
-        if l is None: self.tell('Please choose a raster first.'); return False
+        layer = self.layer()
+        if layer is None: self.tell('Please choose a raster first.'); return False
         if self.grid is not None and not self.grid.count() and self.grid._stamp() != self.grid.stamp: self.grid = self.at = None   # the file is new, and there is nothing to lose
         if self.grid is None:
             try:
-                if l.dataProvider() is None or l.dataProvider().name() != 'gdal': raise ValueError('only rasters from files can be edited')
-                self.grid = self.grids[l.id()] = Grid(file_of(l)); self.names[l.id()] = l.name()
+                if layer.dataProvider() is None or layer.dataProvider().name() != 'gdal': raise ValueError('only rasters from files can be edited')
+                self.grid = self.grids[layer.id()] = Grid(file_of(layer)); self.names[layer.id()] = layer.name()
             except Exception as e: self.tell(words(e)); return False
         return True
 
@@ -292,8 +292,8 @@ class Plugin:
 
     def open(self, on):
         if on:
-            l = self.iface.activeLayer()
-            if isinstance(l, QgsRasterLayer) and not self.panel.isVisible(): self.panel.layers.setLayer(l)
+            layer = self.iface.activeLayer()
+            if isinstance(layer, QgsRasterLayer) and not self.panel.isVisible(): self.panel.layers.setLayer(layer)
             self.panel.sync()
         self.panel.setVisible(on)
         if not on: self.panel.edit.setChecked(False)

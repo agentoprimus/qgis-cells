@@ -132,6 +132,22 @@ p = new(); d = gdal.GetDriverByName('GTiff').Create(p, 50, 50); d.SetGCPs([gdal.
 p = new(); d = gdal.GetDriverByName('GTiff').Create(p, 50, 50); d = None; ok('no position: below zero, as QGIS', Grid(p).cell(3.5, -7.5) == (7, 3))
 p = make(dem); d = gdal.Open(p, 1); d.CreateMaskBand(gdal.GMF_PER_DATASET); d = None; ok('mask refused', fails('mask', Grid, p))
 p = make(dem[:60, :60], driver='HFA', ext='.img'); gdal.Open(p, 1).BuildOverviews('NEAREST', [2, 4]); g = Grid(p); g.set(1, range(60), range(60), 5); t = new(); g.save_copy(t); d = gdal.Open(t); ok('converted file keeps its overviews', d.GetRasterBand(1).GetOverviewCount() == 2 and d.GetRasterBand(1).GetOverview(0).ReadAsArray()[3, 3] == 5); ok('stop while converting', fails('stopped', g.save_copy, new(), lambda q: q < .01))
+import xml.etree.ElementTree as ET
+from core import _clean_xml
+def alike(x, y): return x.tag == y.tag and x.attrib == y.attrib and (x.text or '').strip() == (y.text or '').strip() and len(x) == len(y) and all(alike(a, b) for a, b in zip(x, y))
+side = {'plain': '<PAMDataset><Metadata><MDI key="A">1</MDI></Metadata></PAMDataset>',
+        'all': '<?xml version="1.0"?>\n<!-- hi --><PAMDataset><PAMRasterBand band="1"><Description>Höhe &lt;m&gt; &amp; "x" \'y\'</Description><Histograms><HistItem><HistMin>1</HistMin></HistItem></Histograms><Metadata><MDI key="STATISTICS_MEAN">5</MDI><MDI key="Ü&amp;&quot;">a  b</MDI><MDI>no key</MDI><MDI key="">e</MDI></Metadata></PAMRasterBand></PAMDataset>',
+        'domain': '<PAMDataset><SRS>PROJCS["a",UNIT["m",1]]</SRS><Metadata domain="xml:ESRI" format="xml"><G xsi:type="t" xmlns:xsi="http://x/y"><V/></G></Metadata><GeoTransform> 1.0, 2</GeoTransform></PAMDataset>'}
+for kind, x in side.items():
+    for enc in ('utf-8', 'utf-8-sig') + (('latin-1',) if kind == 'all' else ()):
+        d = tempfile.mkdtemp(dir=T); a, b = d + '/a.xml', d + '/b.xml'; open(a, 'wb').write((x.replace('version="1.0"', 'version="1.0" encoding="ISO-8859-1"') if enc == 'latin-1' else x).encode(enc)); _clean_xml(a, b)
+        w = ET.parse(a)
+        for q in list(w.iter()):
+            for c in list(q):
+                if c.tag == 'Histograms' or (c.tag == 'MDI' and (c.get('key') or '').startswith('STATISTICS_')): q.remove(c)
+        ok(f'side file {kind} {enc}', alike(w.getroot(), ET.parse(b).getroot()))
+bomb = '<!DOCTYPE z [<!ENTITY a "' + 'x' * 1000 + '">' + ''.join(f'<!ENTITY {c} "{("&" + p + ";") * 10}">' for p, c in zip('abcdefgh', 'bcdefghi')) + ']><PAMDataset><D>&i;</D></PAMDataset>'
+d = tempfile.mkdtemp(dir=T); open(d + '/a', 'w').write(bomb); t0 = time.time(); _clean_xml(d + '/a', d + '/b'); ok('file meant to fill the memory', time.time() - t0 < 2 and (not os.path.exists(d + '/b') or os.path.getsize(d + '/b') < 20000))
 p = make(dem); open(p + '.aux.xml', 'w').write('<PAMDataset><broken'); g = Grid(p); g.set(1, 1, 1, 5); t = new(); g.save_copy(t); ok('broken side file', read(t)[1, 1] == 5)
 p = new(); gdal.GetDriverByName('GTiff').Create(p, 12000, 12000, 1, gdal.GDT_Byte, ['SPARSE_OK=TRUE', 'TILED=YES']); L = ogr.CreateGeometryFromWkt('LINESTRING(0.5 -0.5,11999.5 -11999.5)'); g = Grid(p); r, c = g.cells_in(L.ExportToWkb()); ok('long line over a large grid', 12000 <= len(r) <= 36000 and len(set(zip(r.tolist(), c.tolist()))) == len(r) and set(range(12000)) == set(r.tolist()), len(r))
 ok('text of values', Grid(make(np.full((3, 3), .1))).text(1, np.float32(.1)) == '0.1' and Grid(make(np.full((3, 3), 1 / 3), gdal.GDT_Float64)).text(1, np.float64(1 / 3)) == '0.3333333333333333')
