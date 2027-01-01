@@ -1,6 +1,6 @@
 import math, os
 import numpy as np
-from qgis.core import Qgis, QgsCoordinateTransform, QgsGeometry, QgsMapLayerProxyModel, QgsMapLayerStyle, QgsPointXY, QgsProject, QgsProviderRegistry, QgsRasterLayer, QgsWkbTypes
+from qgis.core import Qgis, QgsCoordinateTransform, QgsCsException, QgsGeometry, QgsMapLayerProxyModel, QgsMapLayerStyle, QgsPointXY, QgsProject, QgsProviderRegistry, QgsRasterLayer, QgsWkbTypes
 from qgis.gui import QgsApplicationExitBlockerInterface, QgsMapCanvasItem, QgsMapLayerComboBox, QgsMapTool, QgsRasterBandComboBox, QgsRubberBand
 from qgis.PyQt.QtCore import QPointF, QRectF, Qt, QTimer
 from qgis.PyQt.QtGui import QColor, QFont, QIcon, QImage, QKeySequence, QPen, QPolygonF, QTransform
@@ -238,7 +238,10 @@ class Panel(QDockWidget):
 
     def whole(self, shape, t):
         """Refuses a shape that another projection tears apart, as at the date line: there the middle of a short piece lands far from the middle of its ends."""
-        p = [QgsPointXY(q.x(), q.y()) for q in shape.vertices()]
+        try: self._whole([QgsPointXY(q.x(), q.y()) for q in shape.vertices()], t)
+        except QgsCsException: raise Problem('shape')
+
+    def _whole(self, p, t):
         for a, b in zip(p, p[1:]):
             m = t.transform(QgsPointXY((a.x() + b.x()) / 2, (a.y() + b.y()) / 2)); a, b = t.transform(a), t.transform(b); long = math.hypot(b.x() - a.x(), b.y() - a.y())
             if not math.isfinite(long) or math.hypot(m.x() - (a.x() + b.x()) / 2, m.y() - (a.y() + b.y()) / 2) > .25 * long: raise Problem('shape')
