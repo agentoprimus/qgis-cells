@@ -1,10 +1,10 @@
 import math, os
 import numpy as np
 from qgis.core import Qgis, QgsCoordinateTransform, QgsGeometry, QgsMapLayerProxyModel, QgsMapLayerStyle, QgsPointXY, QgsProject, QgsProviderRegistry, QgsRasterLayer, QgsWkbTypes
-from qgis.gui import QgsApplicationExitBlockerInterface, QgsMapCanvasItem, QgsMapLayerComboBox, QgsMapTool, QgsRubberBand
+from qgis.gui import QgsApplicationExitBlockerInterface, QgsMapCanvasItem, QgsMapLayerComboBox, QgsMapTool, QgsRasterBandComboBox, QgsRubberBand
 from qgis.PyQt.QtCore import QPointF, QRectF, Qt
 from qgis.PyQt.QtGui import QColor, QFont, QIcon, QImage, QKeySequence, QPen, QPolygonF, QTransform
-from qgis.PyQt.QtWidgets import QApplication, QButtonGroup, QCheckBox, QComboBox, QDockWidget, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressDialog, QPushButton, QRadioButton, QVBoxLayout, QWidget
+from qgis.PyQt.QtWidgets import QApplication, QButtonGroup, QCheckBox, QDockWidget, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressDialog, QPushButton, QRadioButton, QVBoxLayout, QWidget
 try: from qgis.PyQt.QtGui import QAction
 except ImportError: from qgis.PyQt.QtWidgets import QAction
 from .core import B, Grid, Problem
@@ -29,7 +29,7 @@ def show(v): return 'NoData' if v is None else repr(v) if isinstance(v, int) els
 
 
 class Marks(QgsMapCanvasItem):
-    """Edited cells in orange; zoomed in far enough, the value of every cell in view."""
+    """Edited cells in magenta; zoomed in far enough, the value of every cell in view."""
     def __init__(self, canvas, panel): super().__init__(canvas); self.canvas, self.panel = canvas, panel; self.setZValue(50); self.written = 0
 
     def boundingRect(self): return QRectF(0, 0, self.canvas.width(), self.canvas.height())
@@ -52,7 +52,7 @@ class Marks(QgsMapCanvasItem):
                 t = QTransform(); ok = QTransform.quadToQuad(QPolygonF([QPointF(0, 0), QPointF(w, 0), QPointF(w, h), QPointF(0, h)]), quad, t)
                 if isinstance(ok, tuple): ok, t = ok
                 if not ok: continue
-                px = np.zeros((h, w, 4), 'u1'); px[m] = (0, 120, 240, 130); data = px.tobytes(); img = QImage(data, w, h, w * 4, QImage.Format.Format_ARGB32_Premultiplied if False else QImage.Format.Format_ARGB32)
+                px = np.zeros((h, w, 4), 'u1'); px[m] = (170, 0, 230, 165); data = px.tobytes(); img = QImage(data, w, h, w * 4, QImage.Format.Format_ARGB32)
                 painter.save(); painter.setTransform(t, True); painter.drawImage(0, 0, img); painter.restore()
             self._numbers(painter, g, band, at, view)
         except Exception: pass   # never disturb QGIS while it draws; the next refresh tries again
@@ -69,12 +69,12 @@ class Marks(QgsMapCanvasItem):
             for c in range(c0, c1):
                 raw = g.raw(band, r, c); s = 'NoData' if g.is_nodata(band, raw) else f'{g.to_value(band, raw):.6g}'; q = [at(r + y, c + x) for x, y in ((0, 0), (1, 0), (1, 1), (0, 1))]
                 painter.setPen(QPen(QColor(90, 90, 90, 110), 1)); painter.drawPolygon(QPolygonF(q)); m = QPointF(sum(z.x() for z in q) / 4, sum(z.y() for z in q) / 4); box = QRectF(m.x() - wide / 2, m.y() - high / 2, wide, high)
-                n = painter.fontMetrics().horizontalAdvance(s) + 6; back_ = QRectF(m.x() - n / 2, m.y() - f.pixelSize() * .7, n, f.pixelSize() * 1.4); painter.fillRect(back_, QColor(255, 255, 255, 215)); painter.setPen(QColor(160, 70, 0) if g.edited(band, r, c) else QColor(20, 20, 20)); painter.drawText(box, int(Qt.AlignmentFlag.AlignCenter), s); self.written += 1
+                n = painter.fontMetrics().horizontalAdvance(s) + 6; back_ = QRectF(m.x() - n / 2, m.y() - f.pixelSize() * .7, n, f.pixelSize() * 1.4); painter.fillRect(back_, QColor(255, 255, 255, 215)); painter.setPen(QColor(165, 0, 110) if g.edited(band, r, c) else QColor(20, 20, 20)); painter.drawText(box, int(Qt.AlignmentFlag.AlignCenter), s); self.written += 1
 
 
 class Tool(QgsMapTool):
     def __init__(self, canvas, panel):
-        super().__init__(canvas); self.panel = panel; self.points = []; self.line = QgsRubberBand(canvas, QgsWkbTypes.GeometryType.LineGeometry); self.line.setColor(QColor(230, 90, 0)); self.line.setWidth(2); self.setCursor(Qt.CursorShape.CrossCursor)
+        super().__init__(canvas); self.panel = panel; self.points = []; self.line = QgsRubberBand(canvas, QgsWkbTypes.GeometryType.LineGeometry); self.line.setColor(QColor(230, 0, 170)); self.line.setWidth(2); self.setCursor(Qt.CursorShape.CrossCursor)
 
     def flags(self): return QgsMapTool.Flag.EditTool
 
@@ -118,7 +118,7 @@ class Blocker(QgsApplicationExitBlockerInterface):
 class Panel(QDockWidget):
     def __init__(self, iface, parent):
         super().__init__(NAME, parent); self.setObjectName('RasterCellEditor'); self.iface, self.canvas = iface, iface.mapCanvas(); self.grids = {}; self.names = {}; self.grid = None; self.at = None
-        w = QWidget(); v = QVBoxLayout(w); f = QFormLayout(); v.addLayout(f); self.layers = QgsMapLayerComboBox(); self.layers.setFilters(Qgis.LayerFilter.RasterLayer if hasattr(Qgis, 'LayerFilter') else QgsMapLayerProxyModel.Filter.RasterLayer); self.bands = QComboBox(); f.addRow('Raster', self.layers); f.addRow('Band', self.bands)
+        w = QWidget(); v = QVBoxLayout(w); f = QFormLayout(); v.addLayout(f); self.layers = QgsMapLayerComboBox(); self.layers.setFilters(Qgis.LayerFilter.RasterLayer if hasattr(Qgis, 'LayerFilter') else QgsMapLayerProxyModel.Filter.RasterLayer); self.bands = QgsRasterBandComboBox(); f.addRow('Raster', self.layers); f.addRow('Band', self.bands)
         self.value = QLineEdit(); self.value.setPlaceholderText('for example 12.5'); self.nodata = QCheckBox('NoData'); h = QHBoxLayout(); h.addWidget(self.value); h.addWidget(self.nodata); f.addRow('New value', h)
         self.modes = QButtonGroup(self); h = QHBoxLayout()
         for i, (k, t, tip) in enumerate((('cell', '&Cell', 'Click a cell to change it'), ('line', '&Line', 'Click the points of a line, right-click to finish. Changes every cell the line touches.'), ('polygon', '&Polygon', 'Click the corners, right-click to finish. Changes every cell whose centre is inside.'))):
@@ -126,13 +126,13 @@ class Panel(QDockWidget):
         f.addRow('Change', h); self.edit = QPushButton('Edit on the map'); self.edit.setCheckable(True); v.addWidget(self.edit); self.here = QLabel(); self.here.setMinimumHeight(self.here.fontMetrics().height() * 2); self.here.setWordWrap(True); v.addWidget(self.here)
         self.undo, self.redo = QPushButton('&Undo'), QPushButton('&Redo'); h = QHBoxLayout(); h.addWidget(self.undo); h.addWidget(self.redo); v.addLayout(h); self.state = QLabel(); self.state.setWordWrap(True); v.addWidget(self.state); self.save = QPushButton('&Save as new file…'); v.addWidget(self.save); v.addStretch(); self.setWidget(w)
         self.tool = Tool(self.canvas, self); self.marks = Marks(self.canvas, self); self.blocker = Blocker(self)
-        self.layers.layerChanged.connect(self.choose); self.bands.currentIndexChanged.connect(self.refresh); self.nodata.toggled.connect(lambda on: self.value.setEnabled(not on)); self.edit.toggled.connect(self.start); self.undo.clicked.connect(lambda: self.step('undo')); self.redo.clicked.connect(lambda: self.step('redo')); self.save.clicked.connect(lambda: self.store()); self.canvas.mapToolSet.connect(self.tool_changed)
+        self.layers.layerChanged.connect(self.choose); self.bands.bandChanged.connect(self.refresh); self.nodata.toggled.connect(lambda on: self.value.setEnabled(not on)); self.edit.toggled.connect(self.start); self.undo.clicked.connect(lambda: self.step('undo')); self.redo.clicked.connect(lambda: self.step('redo')); self.save.clicked.connect(lambda: self.store()); self.canvas.mapToolSet.connect(self.tool_changed)
         self.modes.buttonClicked.connect(lambda *_: self.tool.clear()); QgsProject.instance().layersWillBeRemoved.connect(self.removed); self.choose(self.layers.currentLayer())
 
     # ---- state
     def mode(self): return self.modes.checkedButton().mode
 
-    def band(self): return max(1, self.bands.currentIndex() + 1)
+    def band(self): return max(1, self.bands.currentBand())
 
     def layer(self): return self.layers.currentLayer()
 
@@ -140,9 +140,7 @@ class Panel(QDockWidget):
         a, b = self.canvas.mapSettings().destinationCrs(), self.layer().crs(); return QgsCoordinateTransform(b, a, QgsProject.instance()) if back else QgsCoordinateTransform(a, b, QgsProject.instance())
 
     def choose(self, layer):
-        self.tool.clear(); self.grid = self.grids.get(layer.id()) if layer else None; self.bands.blockSignals(True); self.bands.clear()
-        if layer: self.bands.addItems([layer.bandName(i + 1) for i in range(layer.bandCount())])
-        self.bands.blockSignals(False)
+        self.tool.clear(); self.grid = self.grids.get(layer.id()) if layer else None; self.bands.setLayer(layer)
         if self.edit.isChecked() and not self.ready(): self.edit.setChecked(False)
         self.refresh()
 

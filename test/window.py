@@ -5,7 +5,7 @@ from osgeo import gdal, osr
 from qgis.core import Qgis, QgsApplication, QgsCoordinateReferenceSystem, QgsPointXY, QgsProject, QgsRasterLayer
 from qgis.PyQt.QtCore import QEventLoop, QPoint, Qt, QTimer
 from qgis.PyQt.QtTest import QTest
-from qgis.PyQt.QtWidgets import QApplication, QFileDialog, QMessageBox
+from qgis.PyQt.QtWidgets import QApplication, QFileDialog, QLineEdit, QMessageBox
 from qgis.utils import iface, loadPlugin, plugins, startPlugin, updateAvailablePlugins
 gdal.UseExceptions(); OUT = os.environ['OUT']; log = open(OUT + '/window.txt', 'w', buffering=1); bad = 0; T = tempfile.mkdtemp(); N = Qt.KeyboardModifier.NoModifier; L, R = Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton
 def ok(what, x, more=''):
@@ -32,12 +32,12 @@ def main():
     click(10, 10, m=Qt.KeyboardModifier.ShiftModifier); ok('shift takes the value and changes nothing', abs(float(p.value.text()) - g[10, 10]) < 1e-3 and p.grid.count() == 1, p.value.text())
     p.nodata.setChecked(True); click(4, 4); ok('NoData', p.grid.is_nodata(1, p.grid.raw(1, 4, 4)) and 'NoData' in p.here.text()); p.nodata.setChecked(False)
     p.value.setText('500'); p.modes.button(1).click(); click(20, 5); click(20, 15); click(20, 15, R); ok('line', all(val(20, i) == 500 for i in range(5, 16)) and val(20, 16) != 500 and val(19, 9) != 500 and p.grid.count() == 13, p.grid.count())
-    p.value.setText('600'); p.modes.button(2).click(); [click(*q) for q in ((8, 20), (8, 30), (16, 30), (16, 20))]; c.grab().save(OUT + '/drawing.png'); click(16, 20, R); n = p.grid.count() - 13; ok('polygon', val(12, 25) == 600 and val(7, 25) != 600 and val(12, 31) != 600 and 80 <= n <= 99, n)
+    p.value.setText('600'); p.modes.button(2).click(); [click(*q) for q in ((7.5, 19.5), (7.5, 30.5), (16.5, 30.5), (16.5, 19.5))]; c.grab().save(OUT + '/drawing.png'); click(16, 20, R); n = p.grid.count() - 13; ok('polygon', val(12, 25) == 600 and val(7, 25) != 600 and val(12, 31) != 600 and n == 99, n)
     click(1, 1); click(1, 5); QTest.keyClick(c.viewport(), Qt.Key.Key_Escape); wait(); click(9, 9, R); ok('Escape drops the shape', not p.tool.points and p.grid.count() == 13 + n)
     p.undo.click(); ok('undo takes the whole polygon back', p.grid.count() == 13 and val(12, 25) == g[12, 25]); p.redo.click(); ok('redo', p.grid.count() == 13 + n); QTest.keyClick(c.viewport(), Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier); wait(); ok('Ctrl+Z', p.grid.count() == 13, p.grid.count()); p.redo.click()
     iface.mainWindow().grab().save(OUT + '/window.png')
-    img = c.grab().toImage(); q = px(12, 25); a = img.pixelColor(q); o = px(25, 25); z = img.pixelColor(o); ok('changed cells are orange', a.red() - a.blue() > 60 and abs(z.red() - z.blue()) < 30, (a.name(), z.name()))
-    p.bands.setCurrentIndex(1); p.modes.button(0).click(); p.value.setText('7'); click(2, 2); ok('second band', val(2, 2, 2) == 7 and val(2, 2, 1) != 7); p.bands.setCurrentIndex(0)
+    img = c.grab().toImage(); q = px(12, 25); a = img.pixelColor(q); o = px(25, 25); z = img.pixelColor(o); ok('changed cells stand out', a.red() > a.green() + 60 and a.blue() > a.green() + 40 and abs(z.red() - z.green()) < 30, (a.name(), z.name()))
+    p.bands.setBand(2); ok('band can be chosen', p.bands.count() == 2 and p.band() == 2, p.bands.count()); p.modes.button(0).click(); p.value.setText('7'); click(2, 2); ok('second band', val(2, 2, 2) == 7 and val(2, 2, 1) != 7); p.bands.setBand(1)
     # zoomed in: numbers
     r = l.extent(); r.scale(.22); c.setExtent(r); c.refresh(); c.waitWhileRendering(); wait(500); c.grab().save(OUT + '/numbers.png'); ok('numbers in the cells', p.marks.written > 20, p.marks.written); fit()
     # another map projection
@@ -51,7 +51,7 @@ def main():
     def choose():
         w = QApplication.activeModalWidget()
         if not isinstance(w, QFileDialog): return QTimer.singleShot(200, choose)
-        asked.append(w.selectedFiles()[0]); w.selectFile(t); w.accept()
+        asked.append(w.selectedFiles()[0]); w.findChild(QLineEdit).setText(t); w.accept()
     os.environ.get('NATIVE') or QApplication.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs, True); QTimer.singleShot(500, choose); p.save.click(); wait(300); ok('suggests a free name', asked[-1].endswith('dem edited.tif'), asked[-1]); ok('file is there', os.path.exists(t), warned)
     want = np.stack([g, g * 2]); want[0, 3, 7] = 12.5; want[0, 4, 4] = -9999; want[0, 20, 5:16] = 500; want[0, 25, 33] = 1; want[1, 2, 2] = 7; got = gdal.Open(t).ReadAsArray(); k = got[0] == 600; ok('saved values', k.sum() == n and ((got == want) | np.stack([k, k & False])).all()); ok('original unchanged', sha(f) == h)
     ok('new layer is chosen, same look', p.layer().source() == t and p.layer().renderer().type() == l.renderer().type() and p.grid.count() == 0 and not p.save.isEnabled()); ok('closing is free now', p.blocker.allowExit() is True)
