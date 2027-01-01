@@ -1,7 +1,7 @@
 import math, os
 import numpy as np
-from qgis.core import Qgis, QgsApplicationExitBlockerInterface, QgsCoordinateTransform, QgsGeometry, QgsMapLayerProxyModel, QgsMapLayerStyle, QgsPointXY, QgsProject, QgsProviderRegistry, QgsRasterLayer, QgsWkbTypes
-from qgis.gui import QgsMapCanvasItem, QgsMapLayerComboBox, QgsMapTool, QgsRubberBand
+from qgis.core import Qgis, QgsCoordinateTransform, QgsGeometry, QgsMapLayerProxyModel, QgsMapLayerStyle, QgsPointXY, QgsProject, QgsProviderRegistry, QgsRasterLayer, QgsWkbTypes
+from qgis.gui import QgsApplicationExitBlockerInterface, QgsMapCanvasItem, QgsMapLayerComboBox, QgsMapTool, QgsRubberBand
 from qgis.PyQt.QtCore import QPointF, QRectF, Qt
 from qgis.PyQt.QtGui import QColor, QFont, QIcon, QImage, QKeySequence, QPen, QPolygonF, QTransform
 from qgis.PyQt.QtWidgets import QApplication, QButtonGroup, QCheckBox, QComboBox, QDockWidget, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressDialog, QPushButton, QRadioButton, QVBoxLayout, QWidget

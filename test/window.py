@@ -13,6 +13,9 @@ def ok(what, x, more=''):
 def wait(ms=150):
     e = QEventLoop(); QTimer.singleShot(ms, e.quit); e.exec()
 def sha(p): return hashlib.sha256(open(p, 'rb').read()).hexdigest()
+def shown(t, v, tb, msg, *a, **k):
+    global bad; bad += 1; log.write('BAD  QGIS error: ' + str(msg) + '\n' + ''.join(traceback.format_exception(t, v, tb)))
+import qgis.utils; qgis.utils.showException = shown
 def main():
     log.write(f'QGIS {Qgis.QGIS_VERSION}\n'); iface.mainWindow().resize(1400, 850); updateAvailablePlugins(); ok('plugin loads', loadPlugin('cell_editor') and startPlugin('cell_editor')); P = plugins['cell_editor']; p = P.panel; c = iface.mapCanvas()
     f = T + '/dem.tif'; d = gdal.GetDriverByName('GTiff').Create(f, 40, 30, 2, gdal.GDT_Float32, ['COMPRESS=DEFLATE']); d.SetGeoTransform((500000, 10, 0, 5400000, 0, -10)); s = osr.SpatialReference(); s.ImportFromEPSG(32633); d.SetProjection(s.ExportToWkt()); y, x = np.mgrid[0:30, 0:40]; g = (400 + 30 * np.sin(x / 6) + 20 * np.cos(y / 5)).astype('f4')
