@@ -1,0 +1,16 @@
+name: test
+on: [push, workflow_dispatch]
+permissions: {contents: read}
+jobs:
+  qgis:
+    strategy:
+      fail-fast: false
+      matrix: {tag: ['4.4.1', '4.2', 'ltr']}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker run --rm -v "$PWD:/w" -w /w docker.io/qgis/qgis:${{ matrix.tag }} sh -c 'which xvfb-run; timeout 120 xvfb-run -a python3 test/probe.py'
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: "canvas-${{ matrix.tag }}", path: canvas.png, if-no-files-found: ignore, retention-days: 3}
