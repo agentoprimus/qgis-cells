@@ -64,13 +64,34 @@ g = Grid(make(dem)); ok('shape outside', len(g.cells_in(ogr.CreateGeometryFromWk
 r, c = g.cells_in(ogr.CreateGeometryFromWkt('POINT(1012 1988)').ExportToWkb()); ok('point', list(zip(r, c)) == [(2, 2)], (r, c))
 
 # shapes worked out in parts are the same as in one piece
-g = Grid(make(dem)); differ = 0
+g = Grid(make(dem))
 for k in range(60):
     pts = [(random.choice((random.uniform(-20, 720), random.randrange(0, 700, 50))), random.choice((random.uniform(-20, 320), random.randrange(0, 300, 50)))) for _ in range(random.randint(3, 6))]; w = ','.join('%r %r' % tuple(gdal.ApplyGeoTransform(g.gt, *q)) for q in pts + pts[:1])
     for kind in ('POLYGON((%s))', 'LINESTRING(%s)'):
         x = []
         for core.PART in (4096, 50): r, c = g.cells_in(ogr.CreateGeometryFromWkt(kind % w).ExportToWkb()); x.append(set(zip(r.tolist(), c.tolist()))); ok('no cell twice', len(x[-1]) == len(r))
-        ok('in parts: ' + kind[:4], x[0] == x[1] if kind[0] == 'P' else len(x[0] ^ x[1]) <= 6, len(x[0] ^ x[1])); differ += len(x[0] ^ x[1])
+        if kind[0] == 'P':   # only a cell whose centre lies exactly on the edge may go either way
+            def off(r, c): return min(abs((x2 - x1) * (r + .5 - y1) - (y2 - y1) * (c + .5 - x1)) / (math.hypot(x2 - x1, y2 - y1) or 1) for (x1, y1), (x2, y2) in zip(pts, pts[1:] + pts[:1]))
+            ok('polygon in parts', all(off(*z) < 1e-6 for z in x[0] ^ x[1]), (len(x[0] ^ x[1]), max([off(*z) for z in x[0] ^ x[1]] or [0]))); continue
+        # a line along a border may take the cells of either side; but no gap, and no cell it doesn't touch
+        q = pts + pts[:1]; E = 1e-6
+        def gaps(cells):
+            n = 0
+            for (x1, y1), (x2, y2) in zip(q, q[1:]):
+                for i in range(1501):
+                    u, v = x1 + (x2 - x1) * i / 1500, y1 + (y2 - y1) * i / 1500
+                    if E < u < 700 - E and E < v < 300 - E: n += not any((a, b) in cells for a in {math.floor(v - E), math.floor(v + E)} for b in {math.floor(u - E), math.floor(u + E)})
+            return n
+        def far(r, c):
+            for (x1, y1), (x2, y2) in zip(q, q[1:]):   # does the piece of line meet the cell, a hair larger?
+                lo, hi = 0., 1.
+                for o, d, m in ((x1, x2 - x1, c), (y1, y2 - y1, r)):
+                    if d == 0:
+                        if not m - E <= o <= m + 1 + E: lo = 2.
+                    else: t1, t2 = sorted(((m - E - o) / d, (m + 1 + E - o) / d)); lo, hi = max(lo, t1), min(hi, t2)
+                if lo <= hi: return False
+            return True
+        for name, cells in zip(('whole', 'parts'), x): ok(f'line ({name}): no gap', gaps(cells) == 0, (gaps(cells), q)); ok(f'line ({name}): no stray cell', not any(far(*z) for z in cells), [z for z in cells if far(*z)][:4])
 core.PART = 4096
 
 # 400 random steps of set, undo and redo against a second, very simple implementation
