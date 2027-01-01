@@ -168,7 +168,7 @@ os.replace = rep
 time.sleep(.02); os.utime(p); ok('original changed meanwhile', fails('changed', g.save_copy, new())); ok('nothing left behind', not left(), left())
 try: Grid(T + '/none.tif'); ok('missing file', False)
 except RuntimeError: ok('missing file', True)
-p = new(); gdal.GetDriverByName('GTiff').Create(p, 90000, 90000, 1, gdal.GDT_Byte, ['SPARSE_OK=TRUE', 'TILED=YES', 'BIGTIFF=YES']); s = time.time(); r, c = Grid(p).cells_in(ogr.CreateGeometryFromWkt('LINESTRING(0.5 -0.5,89999.5 -89999.5)').ExportToWkb()); s = time.time() - s; ok('line over 90,000 x 90,000 cells is quick', set(r.tolist()) == set(range(90000)) and s < 8, s); print(f'     line over 90,000 x 90,000 cells: {s:.1f} s')
+p = new(); gdal.GetDriverByName('GTiff').Create(p, 90000, 90000, 1, gdal.GDT_Byte, ['SPARSE_OK=TRUE', 'TILED=YES', 'BIGTIFF=YES']); s = time.time(); r, c = Grid(p).cells_in(ogr.CreateGeometryFromWkt('LINESTRING(0.5 -0.5,89999.5 -89999.5)').ExportToWkb()); s = time.time() - s; ok('line over 90,000 x 90,000 cells is quick', set(r.tolist()) == set(range(90000)) and len(r) == 90000 and s < 2, (s, len(r))); print(f'     line over 90,000 x 90,000 cells: {s:.1f} s')
 # size
 if 'small' in sys.argv: print(good, 'of', good + bad, 'right, without the large grid'); sys.exit(bad > 0)
 big = make(np.zeros((6000, 8000), 'f4'), opt=['TILED=YES', 'COMPRESS=DEFLATE']); g = Grid(big); s = time.time(); r, c = np.mgrid[0:2000, 0:2400]; g.set(1, r.ravel(), c.ravel(), 5); a = time.time(); t = new(); g.save_copy(t); e = time.time(); ok('4.8 million cells at once', int((read(t) == 5).sum()) == 4800000); g.undo(); ok('and undone', g.count() == 0); print(f'     4.8 million cells: set {a - s:.1f} s, save and compare 48 million {e - a:.1f} s')

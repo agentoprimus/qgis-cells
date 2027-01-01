@@ -5,7 +5,7 @@ import numpy as np
 from osgeo import gdal, ogr
 
 B = 256                     # edits are kept in squares of this size
-PART = 4096                 # shapes are worked out in squares of this size
+PART = 4096                 # polygons are worked out in squares of this size
 MAX_CELLS = 5_000_000       # most cells one edit may change
 LOSSY = ('JPEG', 'WEBP', 'LERC', 'JXL', 'JPEG2000')
 
@@ -78,23 +78,48 @@ class Grid:
         """Cells of a shape: polygon = centre inside, line = every cell it touches. Returns rows, columns."""
         g = ogr.CreateGeometryFromWkb(bytes(wkb))
         if g is None or g.IsEmpty(): return np.zeros(0, int), np.zeros(0, int)
-        g = g.GetLinearGeometry(); g.FlattenTo2D(); self._to_cells(g); x0, x1, y0, y1 = g.GetEnvelope()
+        g = g.GetLinearGeometry(); g.FlattenTo2D(); self._to_cells(g)
+        if g.GetDimension() < 2: return self._along(g)
+        x0, x1, y0, y1 = g.GetEnvelope()
         if not all(map(math.isfinite, (x0, x1, y0, y1))): raise Problem('shape')
         c0, r0 = max(0, math.floor(x0)), max(0, math.floor(y0)); c1, r1 = min(self.width, math.floor(x1) + 1), min(self.height, math.floor(y1) + 1)
         if c0 >= c1 or r0 >= r1: return np.zeros(0, int), np.zeros(0, int)
-        S = PART; rows, cols, n = [], [], 0   # in parts, so that a long line over a large grid needs little memory
+        S = PART; rows, cols, n = [], [], 0   # in parts, so that a large shape needs little memory
         if ((c1 - c0) // S + 1) * ((r1 - r0) // S + 1) > 600: raise Problem('too_many', MAX_CELLS)
         with _errors():
-            v = (ogr.GetDriverByName('MEM') or ogr.GetDriverByName('Memory')).CreateDataSource('x'); l = v.CreateLayer('x', None, ogr.wkbUnknown); f = ogr.Feature(l.GetLayerDefn()); f.SetGeometry(g); l.CreateFeature(f); line = g.GetDimension() == 1
+            v = (ogr.GetDriverByName('MEM') or ogr.GetDriverByName('Memory')).CreateDataSource('x'); l = v.CreateLayer('x', None, ogr.wkbUnknown); f = ogr.Feature(l.GetLayerDefn()); f.SetGeometry(g); l.CreateFeature(f)
             for y in range(r0, r1, S):
                 for x in range(c0, c1, S):
                     w, h = min(S, c1 - x), min(S, r1 - y)
-                    if line and (c1 - c0 > S or r1 - r0 > S) and not g.Intersects(ogr.CreateGeometryFromWkt(f'POLYGON(({x - 1} {y - 1},{x + w + 1} {y - 1},{x + w + 1} {y + h + 1},{x - 1} {y + h + 1},{x - 1} {y - 1}))')): continue
                     m = gdal.GetDriverByName('MEM').Create('', w, h, 1, gdal.GDT_Byte); m.SetGeoTransform((x, 1, 0, y, 0, 1))
-                    gdal.RasterizeLayer(m, [1], l, burn_values=[1], options=['ALL_TOUCHED=TRUE'] if line else []); r, c = np.nonzero(m.ReadAsArray()); n += len(r)
+                    gdal.RasterizeLayer(m, [1], l, burn_values=[1]); r, c = np.nonzero(m.ReadAsArray()); n += len(r)
                     if n > MAX_CELLS: raise Problem('too_many', MAX_CELLS)
                     rows.append(r + y); cols.append(c + x)
         return (np.concatenate(rows), np.concatenate(cols)) if rows else (np.zeros(0, int), np.zeros(0, int))
+
+    def _along(self, g):
+        """Every cell that points and lines touch. Worked out here and not by GDAL, whose answer differs a little between processors."""
+        found = []; n = 0
+        for p in self._points(g):
+            if not np.isfinite(p).all(): raise Problem('shape')
+            for (x1, y1), (x2, y2) in zip(p, p[1:] if len(p) > 1 else p):
+                dx, dy = x2 - x1, y2 - y1; lo, hi = 0.0, 1.0
+                for o, d, size in ((x1, dx, self.width), (y1, dy, self.height)):   # the part inside the grid
+                    if d == 0: hi = hi if 0 <= o < size else -1.0
+                    else: a, b = sorted((-o / d, (size - o) / d)); lo, hi = max(lo, a), min(hi, b)
+                if lo > hi: continue
+                t = [np.array((lo, hi))]   # where it enters another column or row
+                for o, d in ((x1, dx), (y1, dy)):
+                    if d: a, b = sorted((o + lo * d, o + hi * d)); t.append((np.arange(math.ceil(a), math.floor(b) + 1) - o) / d)
+                t = np.sort(np.clip(np.concatenate(t), lo, hi)); m = (t[:-1] + t[1:]) / 2; c, r = np.floor(x1 + m * dx).astype('i8'), np.floor(y1 + m * dy).astype('i8'); ok = (r >= 0) & (c >= 0) & (r < self.height) & (c < self.width); found.append(r[ok] * self.width + c[ok]); n += len(r)
+                if n > 4 * MAX_CELLS: raise Problem('too_many', MAX_CELLS)
+        flat = np.unique(np.concatenate(found)) if found else np.zeros(0, 'i8')
+        if len(flat) > MAX_CELLS: raise Problem('too_many', MAX_CELLS)
+        return flat // self.width, flat % self.width
+
+    def _points(self, g):
+        if g.GetGeometryCount(): return [p for i in range(g.GetGeometryCount()) for p in self._points(g.GetGeometryRef(i))]
+        return [np.array([(g.GetX(i), g.GetY(i)) for i in range(g.GetPointCount())], float)]
 
     def _to_cells(self, g):
         if g.GetGeometryCount():
