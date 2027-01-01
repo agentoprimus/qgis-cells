@@ -5,7 +5,7 @@ jobs:
   qgis:
     strategy:
       fail-fast: false
-      matrix: {tag: ['4.4.1', '4.2', 'ltr']}
+      matrix: {tag: ['4.4.1', '4.2', 'ltr', 'final-3_34_9']}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -15,3 +15,14 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v4
         with: {name: "out-${{ matrix.tag }}", path: out, if-no-files-found: ignore, retention-days: 3}
+  old:   # GDAL 3.4 and 3.6, as older systems have them
+    strategy:
+      fail-fast: false
+      matrix: {image: ['ubuntu:22.04', 'debian:12']}
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    timeout-minutes: 10
+    steps:
+      - run: apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3-gdal python3-numpy >/dev/null
+      - uses: actions/checkout@v4
+      - run: python3 test/core.py

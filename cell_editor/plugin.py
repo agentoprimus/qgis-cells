@@ -10,10 +10,10 @@ except ImportError: from qgis.PyQt.QtWidgets import QAction
 from .core import B, Grid, Problem
 
 NAME = 'Raster Cell Editor'
-TEXT = {'no_bands': 'This raster has no bands.', 'no_position': 'This raster has no usable position.', 'complex': 'Rasters with complex numbers cannot be edited.', 'mask': 'This raster hides cells with a separate mask. That is not supported yet.',
-        'shape': 'This shape cannot be used here.', 'too_many': 'That is too many cells at once. The limit is {0:,}.', 'outside': 'That is outside the raster.', 'no_nodata': 'This band has no NoData value, so a cell cannot be set to NoData.', 'whole': 'This band holds whole numbers only.',
+TEXT = {'no_bands': 'This raster has no bands.', 'no_position': 'This raster is placed by control points, not by a regular grid. Please georeference it first.', 'complex': 'Rasters with complex numbers cannot be edited.', 'mask': 'This raster hides cells with a separate mask. That is not supported yet.',
+        'signed': 'This raster holds signed bytes in an old form that this QGIS reads wrongly. It cannot be edited here.', 'shape': 'This shape crosses the edge of the map, so it is not clear which cells are meant. Please draw two smaller ones.', 'too_many': 'That is too many cells at once. The limit is {0:,}.', 'outside': 'That is outside the raster.', 'no_nodata': 'This band has no NoData value, so a cell cannot be set to NoData.', 'whole': 'This band holds whole numbers only.',
         'range': 'This band can hold values from {0} to {1}.', 'range_float': 'This band cannot hold that number.', 'exists': 'This file exists already: {0}\n\nExisting files are never replaced. Please choose another name.', 'ending': 'The name must end in .tif or .tiff.',
-        'folder': 'This folder does not exist: {0}', 'changed': 'The original file has been changed by another program since you started. Your edits cannot be saved on top of it.\n\nReload the layer and start again.', 'compare': 'The new file did not match the original plus your edits, so it was deleted. Nothing was saved. Your edits are still here.', 'stopped': 'Stopped. Nothing was saved. Your edits are still here.'}
+        'folder': 'This folder does not exist: {0}', 'changed': 'The original file has been changed by another program since you started, so your edits no longer fit it.', 'compare': 'The new file did not match the original plus your edits, so it was deleted. Nothing was saved. Your edits are still here.', 'stopped': 'Stopped. Nothing was saved. Your edits are still here.'}
 
 
 def words(e): return TEXT[e.code].format(*e.values) if isinstance(e, Problem) else f'{type(e).__name__}: {e}'
@@ -23,9 +23,6 @@ def file_of(layer):
     """What GDAL has to open for a layer."""
     parts = QgsProviderRegistry.instance().decodeUri('gdal', layer.source()); p = parts.get('path') or ''
     return p if os.path.isfile(p) and not parts.get('layerName') and not parts.get('vsiPrefix') else layer.source().split('|')[0]
-
-
-def show(v): return 'NoData' if v is None else repr(v) if isinstance(v, int) else f'{v:.9g}'
 
 
 class Marks(QgsMapCanvasItem):
@@ -117,7 +114,7 @@ class Blocker(QgsApplicationExitBlockerInterface):
 
 class Panel(QDockWidget):
     def __init__(self, iface, parent):
-        super().__init__(NAME, parent); self.setObjectName('RasterCellEditor'); self.iface, self.canvas = iface, iface.mapCanvas(); self.grids = {}; self.names = {}; self.grid = None; self.at = None
+        super().__init__(NAME, parent); self.setObjectName('RasterCellEditor'); self.iface, self.canvas = iface, iface.mapCanvas(); self.grids = {}; self.names = {}; self.grid = None; self.at = None; self.agreed = False
         w = QWidget(); v = QVBoxLayout(w); f = QFormLayout(); v.addLayout(f); self.layers = QgsMapLayerComboBox(); self.layers.setFilters(Qgis.LayerFilter.RasterLayer if hasattr(Qgis, 'LayerFilter') else QgsMapLayerProxyModel.Filter.RasterLayer); self.bands = QgsRasterBandComboBox(); f.addRow('Raster', self.layers); f.addRow('Band', self.bands)
         self.value = QLineEdit(); self.value.setPlaceholderText('for example 12.5'); self.nodata = QCheckBox('NoData'); h = QHBoxLayout(); h.addWidget(self.value); h.addWidget(self.nodata); f.addRow('New value', h)
         self.modes = QButtonGroup(self); h = QHBoxLayout()
@@ -145,7 +142,7 @@ class Panel(QDockWidget):
         except RuntimeError: pass   # the panel is gone
 
     def choose(self, layer):
-        self.tool.clear(); self.grid = self.grids.get(layer.id()) if layer else None; self.bands.setLayer(layer)
+        self.tool.clear(); self.at = None; self.grid = self.grids.get(layer.id()) if layer else None; self.bands.setLayer(layer)
         if self.edit.isChecked() and not self.ready(): self.edit.setChecked(False)
         self.refresh()
 
@@ -153,6 +150,7 @@ class Panel(QDockWidget):
         """Opens the file of the chosen layer, once."""
         l = self.layer()
         if l is None: self.tell('Please choose a raster first.'); return False
+        if self.grid is not None and not self.grid.count() and self.grid._stamp() != self.grid.stamp: self.grid = None   # the file is new, and there is nothing to lose
         if self.grid is None:
             try:
                 if l.dataProvider() is None or l.dataProvider().name() != 'gdal': raise ValueError('only rasters from files can be edited')
@@ -172,14 +170,19 @@ class Panel(QDockWidget):
 
     def removed(self, ids):
         for i in ids:
-            g = self.grids.get(i)
-            if g is not None and g.count() and QMessageBox.question(self, NAME, f'"{self.names[i]}" is being removed, but {g.count():,} changed cells are not saved.\n\nSave them as a new file first?') == QMessageBox.StandardButton.Yes: self.store(i)
-            self.grids.pop(i, None)
-            if g is self.grid: self.grid = None
+            self.keep(i, f'"{self.names.get(i)}" is being removed')
+            if self.grids.pop(i, None) is self.grid: self.grid = None
+
+    def keep(self, i, why):
+        """Asks about unsaved edits until they are saved or given up."""
+        g = self.grids.get(i)
+        while g is not None and g.count() and not self.agreed and QMessageBox.question(self, NAME, f'{why}, but {g.count():,} changed {"cell is" if g.count() == 1 else "cells are"} not saved.\n\nSave as a new file first? With "No" the changes are lost.', QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes) == QMessageBox.StandardButton.Yes:
+            if self.store(i, leaving=True): break
 
     def may_close(self):
         n = {i: g.count() for i, g in self.grids.items() if g.count()}
-        return not n or QMessageBox.question(self, NAME, 'Not saved: ' + ', '.join(f'{c:,} changed cells in "{self.names[i]}"' for i, c in n.items()) + '.\n\nClose anyway and lose them?', QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
+        self.agreed = bool(n) and QMessageBox.question(self, NAME, 'Not saved: ' + ', '.join(f'{c:,} changed {"cell" if c == 1 else "cells"} in "{self.names[i]}"' for i, c in n.items()) + '.\n\nClose anyway and lose them?', QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
+        return not n or self.agreed
 
     def refresh(self, *_):
         g = self.grid; self.undo.setEnabled(bool(g and g.done)); self.redo.setEnabled(bool(g and g.undone)); n = g.count() if g else 0; self.save.setEnabled(n > 0)
@@ -196,13 +199,13 @@ class Panel(QDockWidget):
     def look(self, p=None):
         if p is not None: self.at = self.cell(p)
         if self.grid is None or self.at is None: self.here.setText('Move over the raster to see values.' if self.edit.isChecked() else ''); return
-        r, c = self.at; b = self.band(); raw = self.grid.raw(b, r, c); self.here.setText(f'Row {r + 1}, column {c + 1}: <b>{"NoData" if self.grid.is_nodata(b, raw) else show(self.grid.to_value(b, raw))}</b>' + (' (changed)' if self.grid.edited(b, r, c) else '') + '<br>Shift+click takes the value.')
+        r, c = self.at; b = self.band(); raw = self.grid.raw(b, r, c); self.here.setText(f'Row {r + 1}, column {c + 1}: <b>{"NoData" if self.grid.is_nodata(b, raw) else self.grid.text(b, raw)}</b>' + (' (changed)' if self.grid.edited(b, r, c) else '') + '<br>Shift+click takes the value.')
 
     def take(self, p):
         c = self.cell(p)
         if c is None: return
         raw = self.grid.raw(self.band(), *c); nd = self.grid.is_nodata(self.band(), raw); self.nodata.setChecked(nd)
-        if not nd: v = self.grid.to_value(self.band(), raw); self.value.setText(repr(v) if isinstance(v, int) else str(raw) if self.grid.info[self.band()]['scale'] == 1 and self.grid.info[self.band()]['offset'] == 0 else repr(v))
+        if not nd: self.value.setText(self.grid.text(self.band(), raw))
 
     def number(self):
         if self.nodata.isChecked(): return None
@@ -222,18 +225,23 @@ class Panel(QDockWidget):
             v = self.number(); t = self.transform()
             if not t.isShortCircuited() and shape.type() != QgsWkbTypes.GeometryType.PointGeometry: shape = shape.densifyByCount(30)
             if shape.transform(t) != Qgis.GeometryOperationResult.Success: raise Problem('shape')
+            if self.layer().crs().isGeographic():
+                x = [q.x() for q in shape.vertices()]
+                if any(abs(a - b) > 180 for a, b in zip(x, x[1:])): raise Problem('shape')
             r, c = g.cells_in(bytes(shape.asWkb()))
             if not len(r): self.tell('There is no cell there.', Qgis.MessageLevel.Info); return
-            g.set(self.band(), r, c, v)
+            g.set(self.band(), r, c, v); self.agreed = False; t = self.value.text().strip()
+            if v is not None and g.is_nodata(self.band(), g.to_raw(self.band(), v)): self.tell(f'{t} is the NoData value of this band, so the cells are NoData now.', Qgis.MessageLevel.Info)
+            elif v is not None and ',' in t and len(t.split(',')[1]) == 3: self.tell(f'"{t}" was read as {v}. For thousands, please leave out the comma.', Qgis.MessageLevel.Info)
         except ValueError as e: self.tell(str(e)); self.value.setFocus(); return
         except Exception as e: self.tell(words(e)); return
         self.refresh()
 
     def step(self, what):
-        if self.grid: getattr(self.grid, what)(); self.refresh()
+        if self.grid: getattr(self.grid, what)(); self.agreed = False; self.refresh()
 
     # ---- saving
-    def store(self, layer_id=None, target=None):
+    def store(self, layer_id=None, target=None, leaving=False):
         """Asks for a name and writes the new file. True if it was saved."""
         layer = QgsProject.instance().mapLayer(layer_id) if layer_id else self.layer(); g = self.grids.get(layer.id()) if layer else None
         if g is None or not g.count(): return False
@@ -246,8 +254,13 @@ class Panel(QDockWidget):
         bar = QProgressDialog('Writing and comparing…', 'Stop', 0, 1000, self); bar.setWindowTitle(NAME); bar.setWindowModality(Qt.WindowModality.ApplicationModal); bar.setMinimumDuration(400)
         def tick(p): bar.setValue(int(p * 999)); return not bar.wasCanceled()
         try: n = g.count(); path = g.save_copy(target, tick)
-        except Exception as e: bar.close(); QMessageBox.warning(self, NAME, words(e)); return False
-        bar.close(); new = QgsRasterLayer(path, os.path.splitext(os.path.basename(path))[0])
+        except Exception as e:
+            bar.close()
+            if isinstance(e, Problem) and e.code == 'changed' and not leaving:
+                if QMessageBox.question(self, NAME, words(e) + '\n\nGive up your edits and read the file again?', QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes: self.grids.pop(layer.id(), None); layer.reload(); self.choose(self.layer()); self.ready(); self.refresh()
+            else: QMessageBox.warning(self, NAME, words(e))
+            return False
+        bar.close(); new = QgsRasterLayer() if leaving else QgsRasterLayer(path, os.path.splitext(os.path.basename(path))[0])
         if new.isValid():
             s = QgsMapLayerStyle(); s.readFromLayer(layer); s.writeToLayer(new); QgsProject.instance().addMapLayer(new, False); root = QgsProject.instance().layerTreeRoot(); node = root.findLayer(layer.id()); parent = node.parent() if node else root; parent.insertLayer(parent.children().index(node) if node else 0, new)
         self.grids.pop(layer.id(), None)   # saved: the old layer starts afresh
@@ -279,4 +292,5 @@ class Plugin:
     def seen(self, *_): self.action.blockSignals(True); self.action.setChecked(not self.panel.isHidden()); self.action.blockSignals(False); self.panel.isHidden() and self.panel.edit.setChecked(False); self.panel.marks.update()
 
     def unload(self):
+        for i in list(self.panel.grids): self.panel.keep(i, 'The plugin is being switched off')
         self.iface.unregisterApplicationExitBlocker(self.panel.blocker); self.iface.removeRasterToolBarIcon(self.action); self.iface.removePluginRasterMenu(NAME, self.action); self.panel.close_all(); self.iface.removeDockWidget(self.panel); self.panel.deleteLater(); self.panel = None

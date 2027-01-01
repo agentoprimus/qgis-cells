@@ -30,11 +30,13 @@ def fails(code, f, *a):
 rng = np.random.default_rng(7); random.seed(7); dem = (rng.random((300, 700)) * 900).astype('f4')
 
 # every number type: what goes in, what comes out, what is refused
-for kind, v, wrong in ((gdal.GDT_Byte, 255, 256), (gdal.GDT_Int16, -32768, 32768), (gdal.GDT_UInt16, 65535, -1), (gdal.GDT_Int32, -2**31, 2**31), (gdal.GDT_UInt32, 2**32 - 1, -1), (gdal.GDT_Int64, 2**53 + 1, 2**63), (gdal.GDT_UInt64, 2**64 - 1, -1), (gdal.GDT_Int8, -128, 128), (gdal.GDT_Float32, 1.1, 1e39), (gdal.GDT_Float64, 1e300, math.inf)):
+NEW = int(gdal.VersionInfo()) >= 3070000; print('GDAL', gdal.__version__, 'numpy', np.__version__)
+for kind, v, wrong in [x for x in ((gdal.GDT_Byte, 255, 256), (gdal.GDT_Int16, -32768, 32768), (gdal.GDT_UInt16, 65535, -1), (gdal.GDT_Int32, -2**31, 2**31), (gdal.GDT_UInt32, 2**32 - 1, -1), (getattr(gdal, 'GDT_Int64', None), 2**53 + 1, 2**63), (getattr(gdal, 'GDT_UInt64', None), 2**64 - 1, -1), (getattr(gdal, 'GDT_Int8', None), -128, 128), (gdal.GDT_Float32, 1.1, 1e39), (gdal.GDT_Float64, 1e300, math.inf)) if x[0]]:
     g = Grid(make(np.ones((9, 9)), kind)); name = gdal.GetDataTypeName(kind); t = new(); ok(name + ' set', g.set(1, 4, 5, v) == 1); ok(name + ' too large', fails('range' if g.info[1]['type'].kind in 'iu' else 'range_float', g.set, 1, 0, 0, wrong)); g.save_copy(t); x = read(t); ok(name + ' saved', x[4, 5] == g.info[1]['type'].type(v) and (np.delete(x.ravel(), 41) == 1).all(), x[4, 5])
     if g.info[1]['type'].kind in 'iu': ok(name + ' half', fails('whole', g.set, 1, 0, 0, 1.5))
 g = Grid(make(np.ones((9, 9)), gdal.GDT_Byte, opt=['NBITS=4'])); ok('4 bits', g.set(1, 1, 1, 15) == 1 and fails('range', g.set, 1, 1, 1, 16)); t = new(); g.save_copy(t); ok('4 bits saved', read(t)[1, 1] == 15)
 g = Grid(make(np.full((9, 9), 100), gdal.GDT_Int16, scale=.1, offset=5)); ok('scaled value', g.to_value(1, g.raw(1, 0, 0)) == 15.0); g.set(1, 0, 0, 20); t = new(); g.save_copy(t); d = gdal.Open(t); ok('scaled saved', read(t)[0, 0] == 150 and d.GetRasterBand(1).GetScale() == .1)
+if not NEW: ok('signed bytes refused by old GDAL', fails('signed', Grid, make(np.ones((5, 5)), gdal.GDT_Byte, opt=['PIXELTYPE=SIGNEDBYTE'])))
 # NoData
 for nd in (-9999, math.nan):
     p = make(dem, nd=nd); g = Grid(p); g.set(1, 3, 3, None); ok(f'nodata {nd}', g.is_nodata(1, g.raw(1, 3, 3)) and not g.is_nodata(1, g.raw(1, 3, 4))); ok('nodata twice is no change', g.set(1, 3, 3, None) == 0); t = new(); g.save_copy(t); x = read(t)[3, 3]; ok('nodata saved', x == nd or (x != x and nd != nd)); ok('nodata cell gets a value', g.set(1, 3, 3, 7) == 1)
@@ -88,6 +90,27 @@ p = make(dem, opt=['COMPRESS=LZW']); gdal.Open(p).BuildOverviews('AVERAGE', [2])
 p = make(dem[:50, :50], driver='HFA', ext='.img'); g = Grid(p); g.set(1, 1, 1, 9); t = new(); g.save_copy(t); w = dem[:50, :50].copy(); w[1, 1] = 9; ok('other format becomes GeoTIFF', gdal.Open(t).GetDriver().ShortName == 'GTiff' and (read(t) == w).all())
 p = new('.asc'); gdal.GetDriverByName('AAIGrid').CreateCopy(p, gdal.Open(make(np.round(dem[:20, :20])))); g = Grid(p); g.set(1, 1, 1, 9); t = new(); g.save_copy(t); ok('ascii grid', read(t)[1, 1] == 9)
 p = make(dem[None].repeat(3, 0) / 4, gdal.GDT_Byte, opt=['COMPRESS=JPEG']); g = Grid(p); g.set(1, 1, 1, 9); t = new(); w = read(p); w[0, 1, 1] = 9; g.save_copy(t); ok('jpeg: neighbours unchanged', (read(t) == w).all())
+
+# found by the outside review
+for size, ext in ((1001, False), (1001, True), (777, False)):
+    a = np.zeros((size, size), 'f4'); p = make(a, ov=None if ext else [2, 4, 8, 16, 32, 64, 128]); ext and gdal.Open(p).BuildOverviews('NEAREST', [2, 4, 8, 16, 32, 64, 128]); g = Grid(p); r, c = np.mgrid[0:size, 0:size]; g.set(1, r.ravel(), c.ravel(), 7); t = new(); g.save_copy(t); d, o = gdal.Open(t), gdal.Open(p); S = lambda d: [(x.XSize, x.YSize) for x in (d.GetRasterBand(1).GetOverview(i) for i in range(d.GetRasterBand(1).GetOverviewCount()))]
+    ok(f'every overview is new ({size}, {ext})', S(d) == S(o) and len(S(d)) == 7 and all((d.GetRasterBand(1).GetOverview(i).ReadAsArray() == 7).all() for i in range(7)), (S(d), S(o)))
+for k, nd in ((gdal.GDT_Byte, -9999), (gdal.GDT_Byte, 256), (gdal.GDT_Byte, .5), (gdal.GDT_UInt16, -9999), (gdal.GDT_Int16, -3.4e38), (gdal.GDT_Byte, math.nan)):
+    p = make(np.full((9, 9), 241), k, nd=nd); o = gdal.Open(p); g = Grid(p); ok(f'nodata {nd} that cannot occur', not g.is_nodata(1, g.raw(1, 0, 0)) and fails('no_nodata', g.set, 1, 2, 2, None)); g.set(1, 1, 1, 0); ok('0 is not nodata', not g.is_nodata(1, g.raw(1, 1, 1))); t = new(); g.save_copy(t); d = gdal.Open(t); x, y = d.GetRasterBand(1).GetNoDataValue(), o.GetRasterBand(1).GetNoDataValue(); ok('and stays in the file', x == y or (x != x and y != y), (x, y))
+p = new(); d = gdal.GetDriverByName('GTiff').Create(p, 50, 50); d.SetGCPs([gdal.GCP(x, y, 0, x / 2, y / 2) for x, y in ((0, 0), (100, 0), (0, 100), (100, 100))], ''); d = None; ok('control points refused', fails('no_position', Grid, p))
+p = new(); d = gdal.GetDriverByName('GTiff').Create(p, 50, 50); d = None; ok('no position: below zero, as QGIS', Grid(p).cell(3.5, -7.5) == (7, 3))
+p = make(dem); d = gdal.Open(p, 1); d.CreateMaskBand(gdal.GMF_PER_DATASET); d = None; ok('mask refused', fails('mask', Grid, p))
+p = make(dem[:60, :60], driver='HFA', ext='.img'); gdal.Open(p, 1).BuildOverviews('NEAREST', [2, 4]); g = Grid(p); g.set(1, range(60), range(60), 5); t = new(); g.save_copy(t); d = gdal.Open(t); ok('converted file keeps its overviews', d.GetRasterBand(1).GetOverviewCount() == 2 and d.GetRasterBand(1).GetOverview(0).ReadAsArray()[3, 3] == 5); ok('stop while converting', fails('stopped', g.save_copy, new(), lambda q: q < .01))
+p = make(dem); open(p + '.aux.xml', 'w').write('<PAMDataset><broken'); g = Grid(p); g.set(1, 1, 1, 5); t = new(); g.save_copy(t); ok('broken side file', read(t)[1, 1] == 5)
+p = new(); gdal.GetDriverByName('GTiff').Create(p, 12000, 12000, 1, gdal.GDT_Byte, ['SPARSE_OK=TRUE', 'TILED=YES']); L = ogr.CreateGeometryFromWkt('LINESTRING(0.5 -0.5,11999.5 -11999.5)'); g = Grid(p); r, c = g.cells_in(L.ExportToWkb()); ok('long line over a large grid', 12000 <= len(r) <= 36000 and len(set(zip(r.tolist(), c.tolist()))) == len(r) and set(range(12000)) == set(r.tolist()), len(r))
+ok('text of values', Grid(make(np.full((3, 3), .1))).text(1, np.float32(.1)) == '0.1' and Grid(make(np.full((3, 3), 1 / 3), gdal.GDT_Float64)).text(1, np.float64(1 / 3)) == '0.3333333333333333')
+if os.path.isdir('/proc/self/fd'):
+    for how in ('stop', 'error'):
+        p = make(dem); g = Grid(p); g.set(1, 1, 1, 5); held = []; rm = core._remove; core._remove = lambda f: (held.append([x for x in (os.path.realpath('/proc/self/fd/' + n) for n in os.listdir('/proc/self/fd')) if '~' in x]), rm(f))[1]; e_ = Grid._edit
+        if how == 'error': Grid._edit = lambda self, out: 1 / 0
+        try: g.save_copy(new(), lambda q: q < .7)
+        except (Problem, ZeroDivisionError): pass
+        core._remove = rm; Grid._edit = e_; ok(f'{how}: file closed before it is deleted', held and not any(held), held)
 
 # nothing is overwritten, nothing is left behind when something goes wrong
 left = lambda: [f for f in os.listdir(T) if f.startswith('~')]

@@ -1,5 +1,5 @@
 """Edits of single raster cells, without any window: kept in memory, undone and redone, saved as a NEW file. Needs GDAL and numpy only."""
-import math, os, shutil, uuid
+import contextlib, math, os, traceback, uuid
 import xml.etree.ElementTree as ET
 import numpy as np
 from osgeo import gdal, ogr
@@ -14,8 +14,19 @@ class Problem(Exception):
     def __init__(self, code, *args): super().__init__(code, *args); self.code, self.values = code, args
 
 
+@contextlib.contextmanager
+def _errors():
+    """GDAL reports errors as exceptions inside, and as before outside. gdal.ExceptionMgr does this only from GDAL 3.7 on."""
+    was = [(m, m.GetUseExceptions()) for m in (gdal, ogr)]
+    for m, _ in was: m.UseExceptions()
+    try: yield
+    finally:
+        for m, on in was:
+            if not on: m.DontUseExceptions()
+
+
 def _open(path, update=False):
-    with gdal.ExceptionMgr(useExceptions=True):
+    with _errors():
         return gdal.OpenEx(path, gdal.OF_RASTER | gdal.OF_VERBOSE_ERROR | (gdal.OF_UPDATE if update else 0), open_options=['IGNORE_COG_LAYOUT_BREAK=YES'] if update else [])
 
 
@@ -26,19 +37,24 @@ class Grid:
     def __init__(self, path):
         self.path = path; self.ds = ds = _open(path); self.width, self.height, self.bands = ds.RasterXSize, ds.RasterYSize, ds.RasterCount
         if not self.bands: raise Problem('no_bands')
-        gt = ds.GetGeoTransform(can_return_null=True) or (0, 1, 0, 0, 0, 1); self.inv = gdal.InvGeoTransform(gt); self.gt = gt
+        gt = ds.GetGeoTransform(can_return_null=True)
+        if gt is None and (ds.GetGCPCount() or ds.GetMetadata('RPC')): raise Problem('no_position')   # QGIS shows these bent into place
+        gt = gt or (0, 1, 0, 0, 0, -1)   # like QGIS, which puts a file without a position below the zero line
+        self.inv = gdal.InvGeoTransform(gt); self.gt = gt
         if self.inv is None: raise Problem('no_position')
         self.info = {}
         for b in range(1, self.bands + 1):
             band = ds.GetRasterBand(b); kind = gdal.GetDataTypeName(band.DataType)
             if kind.startswith('C'): raise Problem('complex')
-            if band.GetMaskFlags() & gdal.GMF_PER_DATASET and not band.GetMaskFlags() & gdal.GMF_ALPHA: raise Problem('mask')
+            m = band.GetMaskFlags()
+            if not m & (gdal.GMF_ALL_VALID | gdal.GMF_ALPHA | gdal.GMF_NODATA) or (m & gdal.GMF_PER_DATASET and not m & gdal.GMF_ALPHA): raise Problem('mask')
+            if band.GetMetadataItem('PIXELTYPE', 'IMAGE_STRUCTURE') == 'SIGNEDBYTE': raise Problem('signed')   # GDAL before 3.7 reads these wrong
             kind_np = band.ReadAsArray(0, 0, 1, 1).dtype; bits = int(band.GetMetadataItem('NBITS', 'IMAGE_STRUCTURE') or 0)
             low = high = None
             if kind_np.kind in 'iu':
                 low, high = int(np.iinfo(kind_np).min), int(np.iinfo(kind_np).max)
                 if bits and kind_np.kind == 'u': high = 2 ** bits - 1
-            self.info[b] = dict(type=kind_np, low=low, high=high, nodata=band.GetNoDataValue(), scale=band.GetScale() or 1.0, offset=band.GetOffset() or 0.0)
+            self.info[b] = dict(type=kind_np, low=low, high=high, nodata=_fitting(band.GetNoDataValue(), kind_np, low, high), scale=band.GetScale() or 1.0, offset=band.GetOffset() or 0.0)
         self.blocks = {}; self.done = []; self.undone = []; self.stamp = self._stamp()
 
     def close(self): self.ds = None
@@ -65,14 +81,17 @@ class Grid:
         if not all(map(math.isfinite, (x0, x1, y0, y1))): raise Problem('shape')
         c0, r0 = max(0, math.floor(x0)), max(0, math.floor(y0)); c1, r1 = min(self.width, math.floor(x1) + 1), min(self.height, math.floor(y1) + 1)
         if c0 >= c1 or r0 >= r1: return np.zeros(0, int), np.zeros(0, int)
-        if (c1 - c0) * (r1 - r0) > 20 * MAX_CELLS: raise Problem('too_many', MAX_CELLS)
-        with gdal.ExceptionMgr(useExceptions=True), ogr.ExceptionMgr(useExceptions=True):
-            m = gdal.GetDriverByName('MEM').Create('', c1 - c0, r1 - r0, 1, gdal.GDT_Byte); m.SetGeoTransform((c0, 1, 0, r0, 0, 1))
-            v = ogr.GetDriverByName('MEM' if ogr.GetDriverByName('MEM') else 'Memory').CreateDataSource('x'); l = v.CreateLayer('x', None, ogr.wkbUnknown); f = ogr.Feature(l.GetLayerDefn()); f.SetGeometry(g); l.CreateFeature(f)
-            gdal.RasterizeLayer(m, [1], l, burn_values=[1], options=['ALL_TOUCHED=TRUE'] if g.GetDimension() == 1 else [])
-        r, c = np.nonzero(m.ReadAsArray())
-        if len(r) > MAX_CELLS: raise Problem('too_many', MAX_CELLS)
-        return r + r0, c + c0
+        S = 4096; rows, cols, n = [], [], 0   # in parts, so that a long line over a large grid needs little memory
+        if ((c1 - c0) // S + 1) * ((r1 - r0) // S + 1) > 600: raise Problem('too_many', MAX_CELLS)
+        with _errors():
+            v = (ogr.GetDriverByName('MEM') or ogr.GetDriverByName('Memory')).CreateDataSource('x'); l = v.CreateLayer('x', None, ogr.wkbUnknown); f = ogr.Feature(l.GetLayerDefn()); f.SetGeometry(g); l.CreateFeature(f); line = g.GetDimension() == 1
+            for y in range(r0, r1, S):
+                for x in range(c0, c1, S):
+                    w, h = min(S, c1 - x), min(S, r1 - y); m = gdal.GetDriverByName('MEM').Create('', w, h, 1, gdal.GDT_Byte); m.SetGeoTransform((x, 1, 0, y, 0, 1))
+                    gdal.RasterizeLayer(m, [1], l, burn_values=[1], options=['ALL_TOUCHED=TRUE'] if line else []); r, c = np.nonzero(m.ReadAsArray()); n += len(r)
+                    if n > MAX_CELLS: raise Problem('too_many', MAX_CELLS)
+                    rows.append(r + y); cols.append(c + x)
+        return np.concatenate(rows), np.concatenate(cols)
 
     def _to_cells(self, g):
         if g.GetGeometryCount():
@@ -102,6 +121,10 @@ class Grid:
     def to_value(self, band, raw):
         i = self.info[band]; raw = raw.item() if hasattr(raw, 'item') else raw
         return raw if i['scale'] == 1 and i['offset'] == 0 else raw * i['scale'] + i['offset']
+
+    def text(self, band, raw):
+        """A value as people write it: as many digits as the number type really has."""
+        i = self.info[band]; return str(raw) if i['scale'] == 1 and i['offset'] == 0 else f'{self.to_value(band, raw):.12g}'
 
     def is_nodata(self, band, raw):
         n = self.info[band]['nodata']; return n is not None and bool(_same(np.asarray(raw), self.info[band]['type'].type(n)))
@@ -179,6 +202,7 @@ class Grid:
             except BaseException:
                 for f in final: _remove(f)
                 raise
+        except BaseException as e: traceback.clear_frames(e.__traceback__); raise   # closes the files: Windows does not delete open ones
         finally:
             for f in os.listdir(folder):
                 if f.startswith(mark): _remove(os.path.join(folder, f))
@@ -192,7 +216,7 @@ class Grid:
     def _write(self, tmp, made, progress):
         src = self.ds; st = src.GetMetadata('IMAGE_STRUCTURE') or {}; stem = os.path.splitext(self.path)[0]; files = [os.path.abspath(f) for f in (src.GetFileList() or [])]; me = os.path.abspath(self.path)
         own = src.GetDriver().ShortName == 'GTiff' and os.path.isfile(self.path) and not st.get('COMPRESSION', '').upper().replace('YCBCR ', '').startswith(LOSSY) and all(f.startswith((me, os.path.abspath(stem) + '.')) for f in files)
-        with gdal.ExceptionMgr(useExceptions=True):
+        with _errors():
             if own:   # a copy of the file itself: compression, tiles, tags and colours stay what they are
                 for f in files:
                     to = tmp + f[len(me):] if f.startswith(me) else os.path.splitext(tmp)[0] + f[len(os.path.abspath(stem)):]
@@ -200,12 +224,20 @@ class Grid:
                     else: self._copy(f, to, progress if f == me else lambda p: True)
                 out = _open(tmp, True)
             else:
-                def tick(p, *_): return 1 if progress(p * .9) else 0
-                out = gdal.GetDriverByName('GTiff').CreateCopy(tmp, src, 1, ['COMPRESS=DEFLATE', 'TILED=YES', 'BIGTIFF=IF_SAFER'], tick)
-                if out is None: raise Problem('stopped')
+                stop = []
+                def tick(p, *_):
+                    if not progress(p * .9): stop.append(1)
+                    return 0 if stop else 1
+                try: out = gdal.GetDriverByName('GTiff').CreateCopy(tmp, src, 1, ['COMPRESS=DEFLATE', 'TILED=YES', 'BIGTIFF=IF_SAFER'], tick)
+                except RuntimeError:
+                    if stop: raise Problem('stopped')
+                    raise
+                if stop or out is None: raise Problem('stopped')
             self._edit(out); out.FlushCache()
-            lv = [round(self.width / out.GetRasterBand(1).GetOverview(i).XSize) for i in range(out.GetRasterBand(1).GetOverviewCount())]
-            if lv: how = out.GetRasterBand(1).GetOverview(0).GetMetadataItem('RESAMPLING') or 'NEAREST'; out.BuildOverviews(how, lv)
+            have, n = out.GetRasterBand(1).GetOverviewCount(), src.GetRasterBand(1).GetOverviewCount(); how = (src.GetRasterBand(1).GetOverview(0).GetMetadataItem('RESAMPLING') if n else None) or 'NEAREST'
+            if have:   # refills exactly the small versions that are there
+                for b in range(1, self.bands + 1): o = out.GetRasterBand(b); gdal.RegenerateOverviews(o, [o.GetOverview(i) for i in range(o.GetOverviewCount())], how)
+            elif n: out.BuildOverviews(how, [2 ** (i + 1) for i in range(n)])
             out.FlushCache(); out = None
 
     def _copy(self, a, b, progress):
@@ -234,7 +266,7 @@ class Grid:
 
     def _compare(self, tmp, progress):
         new = _open(tmp)
-        if (new.RasterXSize, new.RasterYSize, new.RasterCount) != (self.width, self.height, self.bands) or not self._same_place(new): raise Problem('compare', 'frame')
+        if (new.RasterXSize, new.RasterYSize, new.RasterCount) != (self.width, self.height, self.bands) or not self._same_place(new) or new.GetRasterBand(1).GetOverviewCount() != self.ds.GetRasterBand(1).GetOverviewCount(): raise Problem('compare', 'frame')
         n = self.bands * ((self.height - 1) // B + 1); i = 0; wide = 16 * B
         for b in range(1, self.bands + 1):
             p, q = self.ds.GetRasterBand(b), new.GetRasterBand(b)
@@ -251,12 +283,20 @@ class Grid:
                 if not progress(i / n): raise Problem('stopped')
 
 
+def _fitting(n, t, low, high):
+    """The NoData value, or None if a cell of this type can never hold it (for example -9999 in bytes)."""
+    if n is None: return None
+    if t.kind in 'iu': return n if math.isfinite(n) and n == int(n) and low <= n <= high else None
+    with np.errstate(over='ignore'): return n if not math.isfinite(n) or np.isfinite(t.type(n)) else None
+
+
 def _nd(p, q): a, b = p.GetNoDataValue(), q.GetNoDataValue(); return a == b or (a is not None and b is not None and a != a and b != b)
 
 
 def _clean_xml(a, b):
     """Copies an .aux.xml without the statistics and histograms: they no longer fit after an edit."""
-    t = ET.parse(a)
+    try: t = ET.parse(a)
+    except ET.ParseError: return   # GDAL ignores a broken one too
     for p in list(t.iter()):
         for c in list(p):
             if c.tag == 'Histograms' or (c.tag == 'MDI' and (c.get('key') or '').startswith('STATISTICS_')): p.remove(c)
