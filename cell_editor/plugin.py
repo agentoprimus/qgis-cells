@@ -2,7 +2,7 @@ import math, os
 import numpy as np
 from qgis.core import Qgis, QgsCoordinateTransform, QgsGeometry, QgsMapLayerProxyModel, QgsMapLayerStyle, QgsPointXY, QgsProject, QgsProviderRegistry, QgsRasterLayer, QgsWkbTypes
 from qgis.gui import QgsApplicationExitBlockerInterface, QgsMapCanvasItem, QgsMapLayerComboBox, QgsMapTool, QgsRasterBandComboBox, QgsRubberBand
-from qgis.PyQt.QtCore import QPointF, QRectF, Qt
+from qgis.PyQt.QtCore import QPointF, QRectF, Qt, QTimer
 from qgis.PyQt.QtGui import QColor, QFont, QIcon, QImage, QKeySequence, QPen, QPolygonF, QTransform
 from qgis.PyQt.QtWidgets import QApplication, QButtonGroup, QCheckBox, QDockWidget, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressDialog, QPushButton, QRadioButton, QVBoxLayout, QWidget
 try: from qgis.PyQt.QtGui import QAction
@@ -126,7 +126,7 @@ class Panel(QDockWidget):
         f.addRow('Change', h); self.edit = QPushButton('Edit on the map'); self.edit.setCheckable(True); v.addWidget(self.edit); self.here = QLabel(); self.here.setMinimumHeight(self.here.fontMetrics().height() * 2); self.here.setWordWrap(True); v.addWidget(self.here)
         self.undo, self.redo = QPushButton('&Undo'), QPushButton('&Redo'); h = QHBoxLayout(); h.addWidget(self.undo); h.addWidget(self.redo); v.addLayout(h); self.state = QLabel(); self.state.setWordWrap(True); v.addWidget(self.state); self.save = QPushButton('&Save as new file…'); v.addWidget(self.save); v.addStretch(); self.setWidget(w)
         self.tool = Tool(self.canvas, self); self.marks = Marks(self.canvas, self); self.blocker = Blocker(self)
-        self.layers.layerChanged.connect(self.choose); self.bands.bandChanged.connect(self.refresh); self.nodata.toggled.connect(lambda on: self.value.setEnabled(not on)); self.edit.toggled.connect(self.start); self.undo.clicked.connect(lambda: self.step('undo')); self.redo.clicked.connect(lambda: self.step('redo')); self.save.clicked.connect(lambda: self.store()); self.canvas.mapToolSet.connect(self.tool_changed)
+        self.layers.layerChanged.connect(lambda *_: QTimer.singleShot(0, self.sync)); self.bands.bandChanged.connect(self.refresh); self.nodata.toggled.connect(lambda on: self.value.setEnabled(not on)); self.edit.toggled.connect(self.start); self.undo.clicked.connect(lambda: self.step('undo')); self.redo.clicked.connect(lambda: self.step('redo')); self.save.clicked.connect(lambda: self.store()); self.canvas.mapToolSet.connect(self.tool_changed)
         self.modes.buttonClicked.connect(lambda *_: self.tool.clear()); QgsProject.instance().layersWillBeRemoved.connect(self.removed); self.choose(self.layers.currentLayer())
 
     # ---- state
@@ -138,6 +138,11 @@ class Panel(QDockWidget):
 
     def transform(self, back=False):
         a, b = self.canvas.mapSettings().destinationCrs(), self.layer().crs(); return QgsCoordinateTransform(b, a, QgsProject.instance()) if back else QgsCoordinateTransform(a, b, QgsProject.instance())
+
+    def sync(self):
+        """QGIS 4 announces a new layer before the list can return it, so the list is asked a moment later."""
+        try: self.choose(self.layer())
+        except RuntimeError: pass   # the panel is gone
 
     def choose(self, layer):
         self.tool.clear(); self.grid = self.grids.get(layer.id()) if layer else None; self.bands.setLayer(layer)
@@ -247,7 +252,7 @@ class Panel(QDockWidget):
             s = QgsMapLayerStyle(); s.readFromLayer(layer); s.writeToLayer(new); QgsProject.instance().addMapLayer(new, False); root = QgsProject.instance().layerTreeRoot(); node = root.findLayer(layer.id()); parent = node.parent() if node else root; parent.insertLayer(parent.children().index(node) if node else 0, new)
         self.grids.pop(layer.id(), None)   # saved: the old layer starts afresh
         if self.grid is g: self.grid = None
-        if new.isValid() and layer_id is None: self.layers.setLayer(new); self.ready()
+        if new.isValid() and layer_id is None: self.layers.setLayer(new); self.choose(new); self.ready()
         self.refresh(); self.tell(f'{n:,} changed {"cell" if n == 1 else "cells"} saved in {path}. The original file is unchanged.', Qgis.MessageLevel.Success); return True
 
     def close_all(self):
@@ -267,6 +272,7 @@ class Plugin:
         if on:
             l = self.iface.activeLayer()
             if isinstance(l, QgsRasterLayer) and not self.panel.isVisible(): self.panel.layers.setLayer(l)
+            self.panel.sync()
         self.panel.setVisible(on)
         if not on: self.panel.edit.setChecked(False)
 
