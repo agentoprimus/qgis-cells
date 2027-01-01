@@ -5,6 +5,7 @@ import numpy as np
 from osgeo import gdal, ogr
 
 B = 256                     # edits are kept in squares of this size
+PART = 4096                 # shapes are worked out in squares of this size
 MAX_CELLS = 5_000_000       # most cells one edit may change
 LOSSY = ('JPEG', 'WEBP', 'LERC', 'JXL', 'JPEG2000')
 
@@ -81,17 +82,19 @@ class Grid:
         if not all(map(math.isfinite, (x0, x1, y0, y1))): raise Problem('shape')
         c0, r0 = max(0, math.floor(x0)), max(0, math.floor(y0)); c1, r1 = min(self.width, math.floor(x1) + 1), min(self.height, math.floor(y1) + 1)
         if c0 >= c1 or r0 >= r1: return np.zeros(0, int), np.zeros(0, int)
-        S = 4096; rows, cols, n = [], [], 0   # in parts, so that a long line over a large grid needs little memory
+        S = PART; rows, cols, n = [], [], 0   # in parts, so that a long line over a large grid needs little memory
         if ((c1 - c0) // S + 1) * ((r1 - r0) // S + 1) > 600: raise Problem('too_many', MAX_CELLS)
         with _errors():
             v = (ogr.GetDriverByName('MEM') or ogr.GetDriverByName('Memory')).CreateDataSource('x'); l = v.CreateLayer('x', None, ogr.wkbUnknown); f = ogr.Feature(l.GetLayerDefn()); f.SetGeometry(g); l.CreateFeature(f); line = g.GetDimension() == 1
             for y in range(r0, r1, S):
                 for x in range(c0, c1, S):
-                    w, h = min(S, c1 - x), min(S, r1 - y); m = gdal.GetDriverByName('MEM').Create('', w, h, 1, gdal.GDT_Byte); m.SetGeoTransform((x, 1, 0, y, 0, 1))
+                    w, h = min(S, c1 - x), min(S, r1 - y)
+                    if line and (c1 - c0 > S or r1 - r0 > S) and not g.Intersects(ogr.CreateGeometryFromWkt(f'POLYGON(({x - 1} {y - 1},{x + w + 1} {y - 1},{x + w + 1} {y + h + 1},{x - 1} {y + h + 1},{x - 1} {y - 1}))')): continue
+                    m = gdal.GetDriverByName('MEM').Create('', w, h, 1, gdal.GDT_Byte); m.SetGeoTransform((x, 1, 0, y, 0, 1))
                     gdal.RasterizeLayer(m, [1], l, burn_values=[1], options=['ALL_TOUCHED=TRUE'] if line else []); r, c = np.nonzero(m.ReadAsArray()); n += len(r)
                     if n > MAX_CELLS: raise Problem('too_many', MAX_CELLS)
                     rows.append(r + y); cols.append(c + x)
-        return np.concatenate(rows), np.concatenate(cols)
+        return (np.concatenate(rows), np.concatenate(cols)) if rows else (np.zeros(0, int), np.zeros(0, int))
 
     def _to_cells(self, g):
         if g.GetGeometryCount():

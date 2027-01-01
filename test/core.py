@@ -63,6 +63,16 @@ for gt in ((1000, 5, 0, 2000, 0, -5), (1000, 5, 0, 2000, 0, 5), (1000, 4, 3, 200
 g = Grid(make(dem)); ok('shape outside', len(g.cells_in(ogr.CreateGeometryFromWkt('POINT(0 0)').ExportToWkb())[0]) == 0)
 r, c = g.cells_in(ogr.CreateGeometryFromWkt('POINT(1012 1988)').ExportToWkb()); ok('point', list(zip(r, c)) == [(2, 2)], (r, c))
 
+# shapes worked out in parts are the same as in one piece
+g = Grid(make(dem)); differ = 0
+for k in range(60):
+    pts = [(random.choice((random.uniform(-20, 720), random.randrange(0, 700, 50))), random.choice((random.uniform(-20, 320), random.randrange(0, 300, 50)))) for _ in range(random.randint(3, 6))]; w = ','.join('%r %r' % tuple(gdal.ApplyGeoTransform(g.gt, *q)) for q in pts + pts[:1])
+    for kind in ('POLYGON((%s))', 'LINESTRING(%s)'):
+        x = []
+        for core.PART in (4096, 50): r, c = g.cells_in(ogr.CreateGeometryFromWkt(kind % w).ExportToWkb()); x.append(set(zip(r.tolist(), c.tolist()))); ok('no cell twice', len(x[-1]) == len(r))
+        ok('in parts: ' + kind[:4], x[0] == x[1] if kind[0] == 'P' else len(x[0] ^ x[1]) <= 6, len(x[0] ^ x[1])); differ += len(x[0] ^ x[1])
+core.PART = 4096
+
 # 400 random steps of set, undo and redo against a second, very simple implementation
 g = Grid(make(dem[None].repeat(2, 0), nd=-9999)); now = dem[None].repeat(2, 0).copy(); past, future = [], []
 for i in range(400):
@@ -137,6 +147,7 @@ os.replace = rep
 time.sleep(.02); os.utime(p); ok('original changed meanwhile', fails('changed', g.save_copy, new())); ok('nothing left behind', not left(), left())
 try: Grid(T + '/none.tif'); ok('missing file', False)
 except RuntimeError: ok('missing file', True)
+p = new(); gdal.GetDriverByName('GTiff').Create(p, 90000, 90000, 1, gdal.GDT_Byte, ['SPARSE_OK=TRUE', 'TILED=YES', 'BIGTIFF=YES']); s = time.time(); r, c = Grid(p).cells_in(ogr.CreateGeometryFromWkt('LINESTRING(0.5 -0.5,89999.5 -89999.5)').ExportToWkb()); s = time.time() - s; ok('line over 90,000 x 90,000 cells is quick', set(r.tolist()) == set(range(90000)) and s < 8, s); print(f'     line over 90,000 x 90,000 cells: {s:.1f} s')
 # size
 if 'small' in sys.argv: print(good, 'of', good + bad, 'right, without the large grid'); sys.exit(bad > 0)
 big = make(np.zeros((6000, 8000), 'f4'), opt=['TILED=YES', 'COMPRESS=DEFLATE']); g = Grid(big); s = time.time(); r, c = np.mgrid[0:2000, 0:2400]; g.set(1, r.ravel(), c.ravel(), 5); a = time.time(); t = new(); g.save_copy(t); e = time.time(); ok('4.8 million cells at once', int((read(t) == 5).sum()) == 4800000); g.undo(); ok('and undone', g.count() == 0); print(f'     4.8 million cells: set {a - s:.1f} s, save and compare 48 million {e - a:.1f} s')

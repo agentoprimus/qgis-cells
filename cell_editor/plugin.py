@@ -10,7 +10,7 @@ except ImportError: from qgis.PyQt.QtWidgets import QAction
 from .core import B, Grid, Problem
 
 NAME = 'Raster Cell Editor'
-TEXT = {'no_bands': 'This raster has no bands.', 'no_position': 'This raster is placed by control points, not by a regular grid. Please georeference it first.', 'complex': 'Rasters with complex numbers cannot be edited.', 'mask': 'This raster hides cells with a separate mask. That is not supported yet.',
+TEXT = {'no_bands': 'This raster has no bands.', 'no_position': 'This raster has no regular grid, for example because it is placed by control points. Please georeference it first.', 'complex': 'Rasters with complex numbers cannot be edited.', 'mask': 'This raster hides cells with a separate mask. That is not supported yet.',
         'signed': 'This raster holds signed bytes in an old form that this QGIS reads wrongly. It cannot be edited here.', 'shape': 'This shape crosses the edge of the map, so it is not clear which cells are meant. Please draw two smaller ones.', 'too_many': 'That is too many cells at once. The limit is {0:,}.', 'outside': 'That is outside the raster.', 'no_nodata': 'This band has no NoData value, so a cell cannot be set to NoData.', 'whole': 'This band holds whole numbers only.',
         'range': 'This band can hold values from {0} to {1}.', 'range_float': 'This band cannot hold that number.', 'exists': 'This file exists already: {0}\n\nExisting files are never replaced. Please choose another name.', 'ending': 'The name must end in .tif or .tiff.',
         'folder': 'This folder does not exist: {0}', 'changed': 'The original file has been changed by another program since you started, so your edits no longer fit it.', 'compare': 'The new file did not match the original plus your edits, so it was deleted. Nothing was saved. Your edits are still here.', 'stopped': 'Stopped. Nothing was saved. Your edits are still here.'}
@@ -150,7 +150,7 @@ class Panel(QDockWidget):
         """Opens the file of the chosen layer, once."""
         l = self.layer()
         if l is None: self.tell('Please choose a raster first.'); return False
-        if self.grid is not None and not self.grid.count() and self.grid._stamp() != self.grid.stamp: self.grid = None   # the file is new, and there is nothing to lose
+        if self.grid is not None and not self.grid.count() and self.grid._stamp() != self.grid.stamp: self.grid = self.at = None   # the file is new, and there is nothing to lose
         if self.grid is None:
             try:
                 if l.dataProvider() is None or l.dataProvider().name() != 'gdal': raise ValueError('only rasters from files can be edited')
@@ -182,6 +182,7 @@ class Panel(QDockWidget):
     def may_close(self):
         n = {i: g.count() for i, g in self.grids.items() if g.count()}
         self.agreed = bool(n) and QMessageBox.question(self, NAME, 'Not saved: ' + ', '.join(f'{c:,} changed {"cell" if c == 1 else "cells"} in "{self.names[i]}"' for i, c in n.items()) + '.\n\nClose anyway and lose them?', QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
+        if self.agreed: QTimer.singleShot(0, lambda: setattr(self, 'agreed', False))   # should QGIS stay open after all, ask again
         return not n or self.agreed
 
     def refresh(self, *_):
@@ -224,10 +225,8 @@ class Panel(QDockWidget):
         try:
             v = self.number(); t = self.transform()
             if not t.isShortCircuited() and shape.type() != QgsWkbTypes.GeometryType.PointGeometry: shape = shape.densifyByCount(30)
+            if not t.isShortCircuited(): self.whole(shape, t)
             if shape.transform(t) != Qgis.GeometryOperationResult.Success: raise Problem('shape')
-            if self.layer().crs().isGeographic():
-                x = [q.x() for q in shape.vertices()]
-                if any(abs(a - b) > 180 for a, b in zip(x, x[1:])): raise Problem('shape')
             r, c = g.cells_in(bytes(shape.asWkb()))
             if not len(r): self.tell('There is no cell there.', Qgis.MessageLevel.Info); return
             g.set(self.band(), r, c, v); self.agreed = False; t = self.value.text().strip()
@@ -236,6 +235,13 @@ class Panel(QDockWidget):
         except ValueError as e: self.tell(str(e)); self.value.setFocus(); return
         except Exception as e: self.tell(words(e)); return
         self.refresh()
+
+    def whole(self, shape, t):
+        """Refuses a shape that another projection tears apart, as at the date line: there the middle of a short piece lands far from the middle of its ends."""
+        p = [QgsPointXY(q.x(), q.y()) for q in shape.vertices()]
+        for a, b in zip(p, p[1:]):
+            m = t.transform(QgsPointXY((a.x() + b.x()) / 2, (a.y() + b.y()) / 2)); a, b = t.transform(a), t.transform(b); long = math.hypot(b.x() - a.x(), b.y() - a.y())
+            if not math.isfinite(long) or math.hypot(m.x() - (a.x() + b.x()) / 2, m.y() - (a.y() + b.y()) / 2) > .25 * long: raise Problem('shape')
 
     def step(self, what):
         if self.grid: getattr(self.grid, what)(); self.agreed = False; self.refresh()
